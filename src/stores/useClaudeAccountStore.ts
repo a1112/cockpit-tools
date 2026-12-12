@@ -5,7 +5,6 @@ import {
   getClaudeUsage,
 } from '../types/claude';
 import * as claudeService from '../services/claudeService';
-import { getProviderCurrentAccountId } from '../services/providerCurrentAccountService';
 import { createProviderAccountStore } from './createProviderAccountStore';
 
 const CLAUDE_ACCOUNTS_CACHE_KEY = 'agtools.claude.accounts.cache';
@@ -30,8 +29,7 @@ export const useClaudeAccountStore = createProviderAccountStore<ClaudeAccount>(
     getUsage: getClaudeUsage,
   },
   {
-    platformId: 'claude',
+    platformId: null,
     currentAccountIdKey: CLAUDE_CURRENT_ACCOUNT_ID_KEY,
-    resolveCurrentAccountId: () => getProviderCurrentAccountId('claude'),
   },
 );

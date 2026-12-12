@@ -18,6 +18,7 @@
     "enable": "Etkinleştir",
     "disable": "Devre dışı bırak",
     "none": "Yok",
+    "noOptions": "Kullanılabilir seçenek yok",
     "detail": "Detaylar",
     "editable": "Düzenlenebilir",
     "preview": "Önizleme",

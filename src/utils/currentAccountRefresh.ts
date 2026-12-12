@@ -69,7 +69,7 @@ export function buildDefaultCurrentAccountRefreshMinutesMap(): CurrentAccountRef
   };
 }
 
-function normalizeCurrentAccountRefreshMinutesMap(
+export function normalizeCurrentAccountRefreshMinutesMap(
   raw?: Partial<Record<CurrentAccountRefreshPlatform, unknown>> | null,
 ): CurrentAccountRefreshMinutesMap {
   const defaults = buildDefaultCurrentAccountRefreshMinutesMap();
@@ -99,12 +99,13 @@ export function loadCurrentAccountRefreshMinutesMap(): CurrentAccountRefreshMinu
 
 export function saveCurrentAccountRefreshMinutesMap(
   raw: Partial<Record<CurrentAccountRefreshPlatform, unknown>>,
+  { requirePersistence = false }: { requirePersistence?: boolean } = {},
 ): CurrentAccountRefreshMinutesMap {
   const normalized = normalizeCurrentAccountRefreshMinutesMap(raw);
   try {
     localStorage.setItem(CURRENT_ACCOUNT_REFRESH_STORAGE_KEY, JSON.stringify(normalized));
-  } catch {
-    // 忽略持久化失败，保持运行时可用
+  } catch (error) {
+    if (requirePersistence) throw error;
   }
   return normalized;
 }

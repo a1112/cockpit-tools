@@ -18,6 +18,7 @@
     "enable": "Enable",
     "disable": "Disable",
     "none": "None",
+    "noOptions": "Không có lựa chọn nào",
     "detail": "Chi tiết",
     "editable": "Có thể chỉnh sửa",
     "preview": "Preview",

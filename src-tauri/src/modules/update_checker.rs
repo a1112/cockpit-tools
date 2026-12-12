@@ -1,5 +1,8 @@
-use crate::modules::logger;
+use crate::modules::{atomic_write, logger};
 use serde::{Deserialize, Serialize};
+use std::io::ErrorKind;
+use std::path::Path;
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -7,8 +10,10 @@ const DEFAULT_CHECK_INTERVAL_HOURS: u64 = 1;
 const LEGACY_DEFAULT_CHECK_INTERVAL_HOURS: u64 = 24;
 const LEGACY_PREVIOUS_DEFAULT_CHECK_INTERVAL_HOURS: u64 = 6;
 const PENDING_UPDATE_NOTES_FILE: &str = "pending_update_notes.json";
+const UPDATE_SETTINGS_FILE: &str = "update_settings.json";
 const CHANGELOG_MARKDOWN_EN: &str = include_str!("../../../CHANGELOG.md");
 const CHANGELOG_MARKDOWN_ZH: &str = include_str!("../../../CHANGELOG.zh-CN.md");
+static UPDATE_SETTINGS_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateSettings {
@@ -324,19 +329,59 @@ pub fn save_pending_update_notes(
     Ok(())
 }
 
+fn with_update_settings_path<T>(
+    operation: impl FnOnce(&Path) -> Result<T, String>,
+) -> Result<T, String> {
+    let _guard = UPDATE_SETTINGS_LOCK
+        .lock()
+        .map_err(|_| "Failed to lock update settings".to_string())?;
+    operation(&get_data_dir()?.join(UPDATE_SETTINGS_FILE))
+}
+
 /// Load update settings from config file
 pub fn load_update_settings() -> Result<UpdateSettings, String> {
-    let data_dir = get_data_dir()?;
-    let settings_path = data_dir.join("update_settings.json");
+    with_update_settings_path(load_update_settings_file)
+}
 
-    if !settings_path.exists() {
-        return Ok(UpdateSettings::default());
-    }
+fn parse_update_settings(content: &[u8]) -> serde_json::Result<UpdateSettings> {
+    serde_json::from_slice(content.strip_prefix(b"\xef\xbb\xbf").unwrap_or(content))
+}
 
-    let content = std::fs::read_to_string(&settings_path)
-        .map_err(|e| format!("Failed to read settings file: {}", e))?;
-    let mut settings: UpdateSettings =
-        serde_json::from_str(&content).map_err(|e| format!("Failed to parse settings: {}", e))?;
+fn load_update_settings_file(settings_path: &Path) -> Result<UpdateSettings, String> {
+    let content = match std::fs::read(settings_path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(UpdateSettings::default()),
+        Err(err) => return Err(format!("Failed to read settings file: {}", err)),
+    };
+    let mut settings = match parse_update_settings(&content) {
+        Ok(settings) => settings,
+        Err(err) if err.is_syntax() || err.is_eof() => {
+            let backup_path = settings_path.with_extension("json.bak");
+            let backup = match std::fs::read(&backup_path) {
+                Ok(backup) => parse_update_settings(&backup).ok(),
+                Err(err) if err.kind() == ErrorKind::NotFound => None,
+                Err(err) => return Err(format!("Failed to read settings backup: {}", err)),
+            };
+            let settings = backup.unwrap_or_else(|| UpdateSettings {
+                auto_check: false,
+                ..UpdateSettings::default()
+            });
+            let timestamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let corrupt_path = settings_path.with_extension(format!("json.corrupt-{}", timestamp));
+            atomic_write::write_bytes_atomic(&corrupt_path, &content)?;
+            write_update_settings_file(settings_path, &settings)?;
+            logger::log_warn(&format!(
+                "Recovered unreadable update settings ({}); original preserved at {}",
+                err,
+                corrupt_path.display()
+            ));
+            settings
+        }
+        Err(err) => return Err(format!("Failed to parse settings: {}", err)),
+    };
 
     let mut should_persist = false;
     if settings.check_interval_hours == 0
@@ -348,7 +393,7 @@ pub fn load_update_settings() -> Result<UpdateSettings, String> {
     }
 
     if should_persist {
-        let _ = save_update_settings(&settings);
+        let _ = write_update_settings_file(settings_path, &settings);
     }
 
     Ok(settings)
@@ -356,38 +401,47 @@ pub fn load_update_settings() -> Result<UpdateSettings, String> {
 
 /// Save update settings to config file
 pub fn save_update_settings(settings: &UpdateSettings) -> Result<(), String> {
-    let data_dir = ensure_data_dir()?;
+    with_update_settings_path(|path| write_update_settings_file(path, settings))
+}
 
-    let settings_path = data_dir.join("update_settings.json");
-
+fn write_update_settings_file(
+    settings_path: &Path,
+    settings: &UpdateSettings,
+) -> Result<(), String> {
     let content = serde_json::to_string_pretty(settings)
         .map_err(|e| format!("Failed to serialize settings: {}", e))?;
 
-    std::fs::write(&settings_path, content)
+    atomic_write::write_string_atomic(settings_path, &content)
         .map_err(|e| format!("Failed to write settings file: {}", e))
 }
 
 /// Update last check time
 pub fn update_last_check_time() -> Result<(), String> {
-    let mut settings = load_update_settings()?;
-    settings.last_check_time = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    save_update_settings(&settings)
+    with_update_settings_path(|path| {
+        let mut settings = load_update_settings_file(path)?;
+        settings.last_check_time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        write_update_settings_file(path, &settings)
+    })
 }
 
 /// Check if a version jump occurred (app was updated since last run)
 /// Returns Some(VersionJumpInfo) if the current version is higher than the last recorded version
 pub fn check_version_jump() -> Result<Option<VersionJumpInfo>, String> {
-    let mut settings = load_update_settings()?;
+    with_update_settings_path(check_version_jump_for_path)
+}
+
+fn check_version_jump_for_path(settings_path: &Path) -> Result<Option<VersionJumpInfo>, String> {
+    let mut settings = load_update_settings_file(settings_path)?;
     let current = CURRENT_VERSION.to_string();
 
     // First run or same version – just record and return
     if settings.last_run_version.is_empty() || settings.last_run_version == current {
         if settings.last_run_version != current {
             settings.last_run_version = current;
-            save_update_settings(&settings)?;
+            write_update_settings_file(settings_path, &settings)?;
         }
         return Ok(None);
     }
@@ -397,7 +451,7 @@ pub fn check_version_jump() -> Result<Option<VersionJumpInfo>, String> {
     // Only trigger if current > previous (upgrade, not downgrade)
     if !compare_versions(&current, &previous) {
         settings.last_run_version = current;
-        save_update_settings(&settings)?;
+        write_update_settings_file(settings_path, &settings)?;
         return Ok(None);
     }
 
@@ -422,7 +476,7 @@ pub fn check_version_jump() -> Result<Option<VersionJumpInfo>, String> {
 
     // Update the stored version
     settings.last_run_version = current.clone();
-    save_update_settings(&settings)?;
+    write_update_settings_file(settings_path, &settings)?;
 
     logger::log_info(&format!("检测到版本跳跃: {} -> {}", previous, current));
 
@@ -437,6 +491,57 @@ pub fn check_version_jump() -> Result<Option<VersionJumpInfo>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_recover_update_settings_from_backup_or_safe_defaults() {
+        for backup in [None, Some(br#"{"auto_check":true,"last_check_time":42}"#)] {
+            let timestamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "cockpit-update-settings-{}-{}",
+                std::process::id(),
+                timestamp
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            let path = dir.join(UPDATE_SETTINGS_FILE);
+            let broken = b"unfinished settings write";
+            std::fs::write(&path, broken).unwrap();
+            if let Some(backup) = backup {
+                std::fs::write(path.with_extension("json.bak"), backup).unwrap();
+            }
+
+            let settings = load_update_settings_file(&path).unwrap();
+            assert_eq!(settings.auto_check, backup.is_some());
+            assert_eq!(
+                settings.last_check_time,
+                if backup.is_some() { 42 } else { 0 }
+            );
+            assert!(!settings.auto_install);
+            assert!(parse_update_settings(&std::fs::read(&path).unwrap()).is_ok());
+            let preserved = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| {
+                    path.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .contains(".corrupt-")
+                })
+                .unwrap();
+            assert_eq!(std::fs::read(preserved).unwrap(), broken);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn test_update_settings_reads_utf8_bom() {
+        let raw = b"\xef\xbb\xbf{\"auto_check\":false,\"last_check_time\":18}";
+        let settings = parse_update_settings(raw).unwrap();
+        assert!(!settings.auto_check);
+        assert_eq!(settings.last_check_time, 18);
+    }
 
     #[test]
     fn test_compare_versions() {

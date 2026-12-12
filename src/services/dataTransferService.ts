@@ -5,9 +5,20 @@ import {
   AccountTransferImportProgress,
   AccountTransferImportResult,
   buildAccountTransferBundle,
-  importAllAccountsFromTransferJson,
+  createAccountTransferImport,
 } from './accountTransferService';
 import { ALL_PLATFORM_IDS, PlatformId } from '../types/platform';
+import {
+  DataTransferConfigStage,
+  DataTransferSelection,
+  matchesTransferValue,
+  openDataTransferCheckpoint,
+  TransferCheckpointWriter,
+  TransferReviewDecision,
+  TransferReviewHandler,
+  TransferReviewLocation,
+  TransferWriteReadback,
+} from './dataTransferCheckpoint';
 import { getGroupSettings, GroupSettings, saveGroupSettings } from './groupService';
 import {
   AccountGroup,
@@ -27,6 +38,7 @@ import {
 import {
   getCodexWakeupCliStatus,
   getCodexWakeupState,
+  readPersistedCodexWakeupState,
   saveCodexWakeupState,
   updateCodexWakeupRuntimeConfig,
 } from './codexWakeupService';
@@ -35,13 +47,15 @@ import {
   CURRENT_ACCOUNT_REFRESH_STORAGE_KEY,
   CurrentAccountRefreshMinutesMap,
   loadCurrentAccountRefreshMinutesMap,
+  normalizeCurrentAccountRefreshMinutesMap,
   saveCurrentAccountRefreshMinutesMap,
 } from '../utils/currentAccountRefresh';
 import {
   DEFAULT_WAKEUP_OFFICIAL_LS_VERSION_MODE,
-  WakeupOfficialLsVersionMode,
   WAKEUP_OFFICIAL_LS_VERSION_STORAGE_KEY,
+  WakeupOfficialLsVersionMode,
   loadWakeupOfficialLsVersionMode,
+  normalizeWakeupOfficialLsVersionMode,
   saveWakeupOfficialLsVersionMode,
 } from '../utils/wakeupOfficialLsVersion';
 import * as accountService from './accountService';
@@ -195,11 +209,6 @@ export interface DataTransferAccountRef {
   domain?: string;
 }
 
-export interface DataTransferSelection {
-  includeAccounts: boolean;
-  includeConfig: boolean;
-}
-
 export interface DataTransferConfigBundle {
   user_config: ExportedUserConfig;
   group_settings: GroupSettings;
@@ -238,11 +247,31 @@ export interface DataTransferImportResult {
   account_result: AccountTransferImportResult | null;
   config_result: DataTransferConfigImportResult | null;
   warnings: DataTransferWarningCode[];
+  incomplete: boolean;
 }
 
-export interface DataTransferImportOptions extends DataTransferSelection {
-  onAccountProgress?: (progress: AccountTransferImportProgress) => void;
+export interface DataTransferConfigReceipt {
+  stage: DataTransferConfigStage;
+  platform?: PlatformId;
+  status: 'pending' | 'running' | 'success' | 'failed';
+  error?: string;
 }
+
+export interface DataTransferImportSnapshot {
+  running: boolean;
+  accounts: AccountTransferImportProgress | null;
+  config: DataTransferConfigReceipt[];
+  result: DataTransferImportResult | null;
+  review: TransferReviewLocation | null;
+}
+
+export interface DataTransferImportSession {
+  run: (decision?: TransferReviewDecision) => Promise<DataTransferImportResult>;
+  getSnapshot: () => DataTransferImportSnapshot;
+  subscribe: (listener: () => void) => () => void;
+}
+
+let transferRunning = false;
 
 interface AccountRegistry {
   byPlatform: Record<PlatformId, TransferAccountRecord[]>;
@@ -265,22 +294,6 @@ const ACCOUNT_LOADERS: Record<PlatformId, AccountLoader> = {
   qoder: async () => (await qoderService.listQoderAccounts()) as unknown as TransferAccountRecord[],
   trae: async () => (await traeService.listTraeAccounts()) as unknown as TransferAccountRecord[],
   workbuddy: async () => (await workbuddyService.listWorkbuddyAccounts()) as unknown as TransferAccountRecord[],
-};
-
-const LEGACY_IMPORTERS: Record<PlatformId, ((jsonContent: string) => Promise<unknown[]>) | undefined> = {
-  antigravity: accountService.importFromJson,
-  codex: codexService.importCodexFromJson,
-  zed: zedService.importZedFromJson,
-  'github-copilot': githubCopilotService.importGitHubCopilotFromJson,
-  windsurf: windsurfService.importWindsurfFromJson,
-  kiro: kiroService.importKiroFromJson,
-  cursor: cursorService.importCursorFromJson,
-  gemini: geminiService.importGeminiFromJson,
-  codebuddy: codebuddyService.importCodebuddyFromJson,
-  codebuddy_cn: codebuddyCnService.importCodebuddyCnFromJson,
-  qoder: qoderService.importQoderFromJson,
-  trae: traeService.importTraeFromJson,
-  workbuddy: workbuddyService.importWorkbuddyFromJson,
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -965,112 +978,199 @@ async function exportConfigBundle(registry: AccountRegistry): Promise<DataTransf
   };
 }
 
-async function importConfigBundle(bundle: DataTransferConfigBundle): Promise<DataTransferConfigImportResult> {
-  const registry = await loadAccountRegistry();
-  let unresolvedAccountRefs = 0;
-  let disabledTaskCount = 0;
-
-  const userConfigImport = importUserConfig(bundle.user_config, registry);
-  unresolvedAccountRefs += userConfigImport.unresolved;
-
-  const needsRestart = await invoke<boolean>('data_transfer_apply_user_config', {
-    config: userConfigImport.config,
-  });
-
-  await saveGroupSettings(
-    bundle.group_settings.groupMappings,
-    bundle.group_settings.groupNames,
-    bundle.group_settings.groupOrder,
-  );
-
-  const accountGroupsImport = importAccountGroups(bundle.account_groups, registry);
-  unresolvedAccountRefs += accountGroupsImport.unresolved;
-  await invoke('save_account_groups', {
-    data: JSON.stringify(accountGroupsImport.groups, null, 2),
-  });
-  invalidateAccountGroupCache();
-
-  const codexAccountGroupsImport = importCodexAccountGroups(bundle.codex_account_groups, registry);
-  unresolvedAccountRefs += codexAccountGroupsImport.unresolved;
-  await invoke('save_codex_account_groups', {
-    data: JSON.stringify(codexAccountGroupsImport.groups, null, 2),
-  });
-  invalidateCodexGroupCache();
-
-  await invoke('save_codex_model_providers', {
-    data: JSON.stringify(bundle.codex_model_providers, null, 2),
-  });
-  invalidateCodexModelProviderCache();
-
-  for (const platform of INSTANCE_PLATFORMS) {
-    const store = bundle.instance_stores[platform];
-    if (!store) continue;
-    const imported = importInstanceStore(platform, store, registry);
-    unresolvedAccountRefs += imported.unresolved;
-    await invoke('data_transfer_replace_instance_store', {
-      platform,
-      store: imported.store,
-    });
-  }
-
-  const antigravityWakeupImport = importAntigravityWakeupState(bundle.antigravity_wakeup, registry);
-  unresolvedAccountRefs += antigravityWakeupImport.unresolved;
-  disabledTaskCount += antigravityWakeupImport.disabledTasks;
-  localStorage.setItem(WAKEUP_ENABLED_KEY, antigravityWakeupImport.state.enabled ? 'true' : 'false');
-  localStorage.setItem(WAKEUP_TASKS_KEY, JSON.stringify(antigravityWakeupImport.state.tasks));
-  localStorage.setItem(
-    WAKEUP_OFFICIAL_LS_VERSION_STORAGE_KEY,
-    antigravityWakeupImport.state.official_ls_version_mode,
-  );
-  saveWakeupOfficialLsVersionMode(antigravityWakeupImport.state.official_ls_version_mode);
-  await invoke('wakeup_sync_state', {
-    enabled: antigravityWakeupImport.state.enabled,
-    tasks: antigravityWakeupImport.state.tasks,
-    officialLsVersionMode: antigravityWakeupImport.state.official_ls_version_mode,
-    runStartupTasks: false,
-  });
-
-  const codexWakeupImport = importCodexWakeupState(bundle.codex_wakeup, registry);
-  unresolvedAccountRefs += codexWakeupImport.unresolved;
-  disabledTaskCount += codexWakeupImport.disabledTasks;
-  await saveCodexWakeupState(
-    codexWakeupImport.state.enabled,
-    codexWakeupImport.state.tasks,
-    codexWakeupImport.state.model_presets,
-  );
-  await updateCodexWakeupRuntimeConfig(
-    normalizeString(codexWakeupImport.state.runtime.codex_cli_path) ?? undefined,
-    normalizeString(codexWakeupImport.state.runtime.node_path) ?? undefined,
-  );
-
-  saveCurrentAccountRefreshMinutesMap(bundle.current_account_refresh_minutes);
-  window.dispatchEvent(new Event('config-updated'));
-  window.dispatchEvent(new Event('wakeup-tasks-updated'));
-
-  return {
-    applied: true,
-    unresolved_account_ref_count: unresolvedAccountRefs,
-    disabled_task_count: disabledTaskCount,
-    needs_restart: needsRestart,
-  };
+function readConfigStore(stage: DataTransferConfigStage) {
+  return invoke<GenericRecord | null>('data_transfer_read_config_store', { stage });
 }
 
-function synthesizeAccountImportResult(
-  platform: PlatformId,
-  importedCount: number,
-): AccountTransferImportResult {
+async function readJsonConfig(command: string, expected: unknown): Promise<TransferWriteReadback> {
+  return matchesTransferValue(expected, JSON.parse(await invoke<string>(command))) ? 0 : 'retry';
+}
+
+function readBrowserJson(key: string, expected: unknown): TransferWriteReadback {
+  const stored = localStorage.getItem(key);
+  return stored !== null && matchesTransferValue(expected, JSON.parse(stored)) ? 0 : 'retry';
+}
+
+function codexTaskDefinition({ next_run_at: _nextRun, ...definition }: CodexWakeupTask) {
+  return definition;
+}
+
+function antigravityTaskDefinitions(value: unknown) {
+  if (!Array.isArray(value)) return value;
+  return value.map((task: unknown) => {
+    if (!isRecord(task)) return task;
+    const { lastRunAt: _lastRun, ...definition } = task;
+    return definition;
+  });
+}
+
+function createConfigImport(bundle: DataTransferConfigBundle) {
+  const instances = INSTANCE_PLATFORMS.flatMap((platform) => {
+    const store = bundle.instance_stores?.[platform];
+    return store ? [{ platform, store }] : [];
+  });
+  let userConfig: ReturnType<typeof importUserConfig>;
+  let accountGroups: ReturnType<typeof importAccountGroups>;
+  let codexGroups: ReturnType<typeof importCodexAccountGroups>;
+  let instanceStores: ReturnType<typeof importInstanceStore>[];
+  let antigravity: ReturnType<typeof importAntigravityWakeupState>['state'];
+  let codex: ReturnType<typeof importCodexWakeupState>['state'];
+  const result: DataTransferConfigImportResult = {
+    applied: false,
+    unresolved_account_ref_count: 0,
+    disabled_task_count: 0,
+    needs_restart: false,
+  };
+
+  const step = (
+    stage: DataTransferConfigStage,
+    write: () => unknown,
+    readback?: () => Promise<TransferWriteReadback> | TransferWriteReadback,
+    onComplete?: (receipt: number) => unknown,
+    platform?: PlatformId,
+  ) => ({
+    receipt: { stage, platform, status: 'pending' } as DataTransferConfigReceipt,
+    write, readback, onComplete,
+  });
+  const steps = [
+    step('prepare', async () => {
+      const registry = await loadAccountRegistry();
+      userConfig = importUserConfig(bundle.user_config, registry);
+      accountGroups = importAccountGroups(bundle.account_groups, registry);
+      codexGroups = importCodexAccountGroups(bundle.codex_account_groups, registry);
+      instanceStores = instances.map(({ platform, store }) => importInstanceStore(platform, store, registry));
+      const antigravityImport = importAntigravityWakeupState(bundle.antigravity_wakeup, registry);
+      const codexImport = importCodexWakeupState(bundle.codex_wakeup, registry);
+      antigravity = antigravityImport.state;
+      codex = codexImport.state;
+      result.unresolved_account_ref_count = userConfig.unresolved + accountGroups.unresolved +
+        codexGroups.unresolved + antigravityImport.unresolved + codexImport.unresolved +
+        instanceStores.reduce((sum, store) => sum + store.unresolved, 0);
+      result.disabled_task_count = antigravityImport.disabledTasks + codexImport.disabledTasks;
+    }),
+    step('userSettings', async () => Number(await invoke<boolean>('data_transfer_apply_user_config',
+      { config: userConfig.config })), async () => {
+      // The previous process may have required a restart before the reply was lost.
+      return await invoke<boolean>('data_transfer_user_config_matches', { config: userConfig.config }) ? 1 : 'retry';
+    }, (receipt) => {
+      result.needs_restart = receipt === 1;
+      window.dispatchEvent(new Event('config-updated'));
+    }),
+    step('autoLaunch', () => invoke('data_transfer_apply_auto_launch', {
+      enabled: userConfig.config.app_auto_launch_enabled === true,
+    }), async () => (await invoke('data_transfer_get_auto_launch')) ===
+      (userConfig.config.app_auto_launch_enabled === true) ? 0 : 'retry'),
+    step('modelGroups', () => saveGroupSettings(
+      bundle.group_settings.groupMappings,
+      bundle.group_settings.groupNames,
+      bundle.group_settings.groupOrder,
+    ), async () => {
+      const stored = await readConfigStore('modelGroups');
+      const settings = bundle.group_settings;
+      return stored && matchesTransferValue(settings.groupMappings, stored.groupMappings) &&
+        matchesTransferValue(settings.groupNames, stored.groupNames) &&
+        matchesTransferValue(settings.groupOrder, stored.groupOrder) ? 0 : 'retry';
+    }),
+    step('accountGroups', () => invoke('save_account_groups', { data: JSON.stringify(accountGroups.groups, null, 2) }),
+      () => readJsonConfig('load_account_groups', accountGroups.groups), invalidateAccountGroupCache),
+    step('codexGroups', () => invoke('save_codex_account_groups', { data: JSON.stringify(codexGroups.groups, null, 2) }),
+      () => readJsonConfig('load_codex_account_groups', codexGroups.groups), invalidateCodexGroupCache),
+    step('modelProviders', () => invoke('save_codex_model_providers', { data: JSON.stringify(bundle.codex_model_providers, null, 2) }),
+      () => readJsonConfig('load_codex_model_providers', bundle.codex_model_providers), invalidateCodexModelProviderCache),
+    ...instances.map(({ platform }, index) => step('instances', () => invoke('data_transfer_replace_instance_store', {
+      platform,
+      store: instanceStores[index].store,
+    }), async () => await invoke<boolean>('data_transfer_instance_store_matches', {
+      platform, store: instanceStores[index].store,
+    }) ? 0 : 'retry', undefined, platform)),
+    step('antigravityEnabled', () => localStorage.setItem(WAKEUP_ENABLED_KEY, String(antigravity.enabled)),
+      () => localStorage.getItem(WAKEUP_ENABLED_KEY) === String(antigravity.enabled) ? 0 : 'retry'),
+    step('antigravityTasks', () => localStorage.setItem(WAKEUP_TASKS_KEY, JSON.stringify(antigravity.tasks)), () => {
+      const stored = localStorage.getItem(WAKEUP_TASKS_KEY);
+      return stored !== null && matchesTransferValue(antigravityTaskDefinitions(antigravity.tasks),
+        antigravityTaskDefinitions(JSON.parse(stored))) ? 0 : 'retry';
+    }),
+    step('antigravityScheduler', () => invoke('wakeup_sync_state', {
+      enabled: antigravity.enabled,
+      tasks: antigravity.tasks,
+      officialLsVersionMode: antigravity.official_ls_version_mode,
+      runStartupTasks: false,
+      requirePersistence: true,
+    }), async () => {
+      const stored = await readConfigStore('antigravityScheduler');
+      return stored && stored.enabled === antigravity.enabled && matchesTransferValue(antigravityTaskDefinitions(antigravity.tasks),
+        antigravityTaskDefinitions(stored.tasks), true) ? 0 : 'retry';
+    }),
+    step('antigravityVersion', () => saveWakeupOfficialLsVersionMode(antigravity.official_ls_version_mode),
+      () => localStorage.getItem(WAKEUP_OFFICIAL_LS_VERSION_STORAGE_KEY) ===
+        normalizeWakeupOfficialLsVersionMode(antigravity.official_ls_version_mode) ? 0 : 'retry',
+      async () => {
+        // This mode also lives in the current process and may need restoring after readback.
+        await invoke('wakeup_set_official_ls_version_mode', { mode: antigravity.official_ls_version_mode });
+        window.dispatchEvent(new Event('wakeup-tasks-updated'));
+      }),
+    step('codexRuntime', () => updateCodexWakeupRuntimeConfig(
+      normalizeString(codex.runtime.codex_cli_path) ?? undefined,
+      normalizeString(codex.runtime.node_path) ?? undefined,
+    ), async () => {
+      const stored = await readConfigStore('codexRuntime');
+      return stored && normalizeString(stored.codexCliPath) === normalizeString(codex.runtime.codex_cli_path) &&
+        normalizeString(stored.nodePath) === normalizeString(codex.runtime.node_path) ? 0 : 'retry';
+    }),
+    step('codexTasks', () => saveCodexWakeupState(codex.enabled, codex.tasks, codex.model_presets), async () => {
+      const stored = await readPersistedCodexWakeupState();
+      if (stored === null) return 'retry';
+      // The Codex scheduler can normalize imported tasks and calculate their next run time.
+      // A different stored definition requires review before resetting any schedules.
+      return stored.enabled === codex.enabled && matchesTransferValue(codex.model_presets, stored.model_presets, true) &&
+        matchesTransferValue(codex.tasks.map(codexTaskDefinition), stored.tasks.map(codexTaskDefinition), true) ? 0 : 'review';
+    }, () => window.dispatchEvent(new Event('wakeup-tasks-updated'))),
+    step('refreshInterval', () => saveCurrentAccountRefreshMinutesMap(bundle.current_account_refresh_minutes, { requirePersistence: true }),
+      () => readBrowserJson(CURRENT_ACCOUNT_REFRESH_STORAGE_KEY,
+        normalizeCurrentAccountRefreshMinutesMap(bundle.current_account_refresh_minutes)),
+      () => window.dispatchEvent(new Event('config-updated'))),
+  ];
+
+  const getReceipts = () => steps.map(({ receipt }) => ({ ...receipt }));
   return {
-    imported_count: importedCount,
-    platform_success_count: importedCount > 0 ? 1 : 0,
-    platform_failed_count: importedCount > 0 ? 0 : 1,
-    platform_skipped_count: 0,
-    details: [
-      {
-        platform,
-        imported_count: importedCount,
-        skipped: false,
-      },
-    ],
+    getReceipts,
+    async run(
+      onProgress: (receipts: DataTransferConfigReceipt[]) => void,
+      checkpoint: TransferCheckpointWriter,
+      onReview: TransferReviewHandler,
+    ) {
+      for (const { receipt, write, readback, onComplete } of steps) {
+        if (receipt.status === 'success') continue;
+        receipt.status = 'running';
+        delete receipt.error;
+        onProgress(getReceipts());
+        try {
+          const { stage, platform } = receipt;
+          if (stage === 'prepare') {
+            await write();
+          } else {
+            if (!readback) throw new Error('transfer_checkpoint_incompatible');
+            const id = `config:${stage}${platform ? `:${platform}` : ''}`;
+            const value = await checkpoint.write(id, async () => {
+              const written = await write();
+              return typeof written === 'number' ? written : 0;
+            }, readback, (revision) => onReview(id, {
+              kind: 'config', step: stage, platform,
+            }, stage === 'userSettings' ? 1 : 0, revision));
+            await onComplete?.(value);
+          }
+          receipt.status = 'success';
+        } catch (error) {
+          receipt.status = 'failed';
+          receipt.error = String(error).replace(/^Error:\s*/, '') || 'config_import_failed';
+          onProgress(getReceipts());
+          return { ...result };
+        }
+        onProgress(getReceipts());
+      }
+      result.applied = true;
+      return { ...result };
+    },
   };
 }
 
@@ -1079,6 +1179,11 @@ function detectLegacyPlatform(value: unknown): PlatformId | null {
   if (!sample) return null;
 
   const id = normalizeString(sample.id);
+  if (id?.startsWith('zed_')) return 'zed';
+  if (typeof sample.version === 'string' && Array.isArray(sample.accounts) &&
+    sample.accounts.some((account) => isRecord(account) && normalizeString(account.id)?.startsWith('zed_'))) {
+    return 'zed';
+  }
   if (id?.startsWith('codebuddy_cn_')) return 'codebuddy_cn';
   if (id?.startsWith('workbuddy_')) return 'workbuddy';
   if (id?.startsWith('codebuddy_')) return 'codebuddy';
@@ -1136,19 +1241,6 @@ function detectLegacyPlatform(value: unknown): PlatformId | null {
   return null;
 }
 
-async function importLegacyAccountJson(
-  platform: PlatformId,
-  jsonContent: string,
-): Promise<AccountTransferImportResult> {
-  const importer = LEGACY_IMPORTERS[platform];
-  if (!importer) {
-    throw new Error('unsupported_legacy_account_json');
-  }
-  const imported = await importer(jsonContent);
-  const importedCount = Array.isArray(imported) ? imported.length : 0;
-  return synthesizeAccountImportResult(platform, importedCount);
-}
-
 export function getDataTransferFileNameBase(selection: DataTransferSelection): string {
   if (selection.includeAccounts && selection.includeConfig) {
     return 'cockpit_data_backup';
@@ -1183,88 +1275,130 @@ export async function exportDataTransferJson(selection: DataTransferSelection): 
   return JSON.stringify(bundle, null, 2);
 }
 
-export async function importDataTransferJson(
+export function createDataTransferImport(
   jsonContent: string,
-  options: DataTransferImportOptions,
-): Promise<DataTransferImportResult> {
-  ensureSelection(options);
-  const parsed = parseJsonOrThrow(jsonContent, 'invalid_json');
+  selection: DataTransferSelection,
+): DataTransferImportSession {
+  ensureSelection(selection);
+  const { includeAccounts, includeConfig } = selection;
+  const parsed = parseJsonOrThrow(jsonContent.trim(), 'invalid_json');
+  const warnings: DataTransferWarningCode[] = [];
+  let format: LegacyFormat;
+  let legacyPlatform: PlatformId | null = null;
+  let runAccounts: ReturnType<typeof createAccountTransferImport> | null = null;
+  let config: ReturnType<typeof createConfigImport> | null = null;
 
   if (isDataTransferBundle(parsed)) {
+    format = 'data_bundle';
     if (parsed.version !== DATA_TRANSFER_VERSION) {
       throw new Error('invalid_bundle_version');
     }
-
-    const warnings: DataTransferWarningCode[] = [];
-    let accountResult: AccountTransferImportResult | null = null;
-    let configResult: DataTransferConfigImportResult | null = null;
-
-    if (options.includeAccounts) {
-      if (parsed.accounts) {
-        accountResult = await importAllAccountsFromTransferJson(JSON.stringify(parsed.accounts), {
-          onProgress: options.onAccountProgress,
-        });
-      } else {
-        warnings.push('accounts_section_missing');
-      }
+    if (includeAccounts) {
+      if (parsed.accounts) runAccounts = createAccountTransferImport(parsed.accounts);
+      else warnings.push('accounts_section_missing');
     }
-
-    if (options.includeConfig) {
-      if (parsed.config) {
-        configResult = await importConfigBundle(parsed.config);
-      } else {
-        warnings.push('config_section_missing');
-      }
+    if (includeConfig) {
+      if (parsed.config) config = createConfigImport(parsed.config);
+      else warnings.push('config_section_missing');
     }
-
-    if (!accountResult && !configResult) {
+    if (!runAccounts && !config) {
       throw new Error('selected_sections_missing');
     }
-
-    return {
-      detected_format: 'data_bundle',
-      imported_account_count: accountResult?.imported_count ?? 0,
-      account_result: accountResult,
-      config_result: configResult,
-      warnings,
-    };
+  } else if (isAccountTransferBundleLike(parsed)) {
+    format = 'account_bundle';
+    if (!includeAccounts) throw new Error('accounts_section_required');
+    runAccounts = createAccountTransferImport(parsed);
+    if (includeConfig) warnings.push('config_section_missing');
+  } else {
+    format = 'legacy_account_json';
+    legacyPlatform = detectLegacyPlatform(parsed);
+    if (!legacyPlatform) throw new Error('unsupported_legacy_account_json');
+    if (!includeAccounts) throw new Error('accounts_section_required');
+    runAccounts = createAccountTransferImport(parsed, legacyPlatform);
+    if (includeConfig) warnings.push('config_section_missing');
   }
 
-  if (isAccountTransferBundleLike(parsed)) {
-    if (!options.includeAccounts) {
-      throw new Error('accounts_section_required');
+  let snapshot: DataTransferImportSnapshot = {
+    running: false,
+    accounts: null,
+    config: config?.getReceipts() ?? [],
+    result: null,
+    review: null,
+  };
+  let accountResult: AccountTransferImportResult | null = null;
+  let configResult: DataTransferConfigImportResult | null = null;
+  let active: Promise<DataTransferImportResult> | null = null;
+  let pendingReview: { id: string; confirmedReceipt: number; revision: number } | null = null;
+  const listeners = new Set<() => void>();
+  const update = (patch: Partial<DataTransferImportSnapshot>) => {
+    snapshot = { ...snapshot, ...patch };
+    for (const listener of listeners) {
+      try {
+        listener();
+      } catch (error) {
+        console.error('Data transfer progress listener failed', error);
+      }
     }
+  };
+  const onReview: TransferReviewHandler = (id, review, confirmedReceipt, revision) => {
+    pendingReview = { id, confirmedReceipt, revision };
+    update({ review });
+  };
 
-    const accountResult = await importAllAccountsFromTransferJson(jsonContent, {
-      onProgress: options.onAccountProgress,
-    });
-
-    return {
-      detected_format: 'account_bundle',
-      imported_account_count: accountResult.imported_count,
-      account_result: accountResult,
-      config_result: null,
-      warnings: options.includeConfig ? ['config_section_missing'] : [],
-    };
-  }
-
-  const legacyPlatform = detectLegacyPlatform(parsed);
-  if (!legacyPlatform) {
-    throw new Error('unsupported_legacy_account_json');
-  }
-  if (!options.includeAccounts) {
-    throw new Error('accounts_section_required');
-  }
-
-  const accountResult = await importLegacyAccountJson(legacyPlatform, jsonContent);
   return {
-    detected_format: 'legacy_account_json',
-    legacy_account_platform: legacyPlatform,
-    imported_account_count: accountResult.imported_count,
-    account_result: accountResult,
-    config_result: null,
-    warnings: options.includeConfig ? ['config_section_missing'] : [],
+    getSnapshot: () => snapshot,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    run(decision) {
+      if (active) return active;
+      if (snapshot.result && !snapshot.result.incomplete) return Promise.resolve(snapshot.result);
+      if (transferRunning) return Promise.reject(new Error('transfer_import_busy'));
+      if (decision && !pendingReview) return Promise.reject(new Error('transfer_checkpoint_changed'));
+
+      transferRunning = true;
+      active = Promise.resolve().then(async () => {
+        const checkpoint = await openDataTransferCheckpoint(jsonContent, { includeAccounts, includeConfig });
+        if (decision && pendingReview) {
+          await checkpoint.review(pendingReview.id, decision, pendingReview.confirmedReceipt, pendingReview.revision);
+        }
+        pendingReview = null;
+        update({ review: null });
+        if (runAccounts) {
+          accountResult = await runAccounts((accounts) => update({ accounts }), checkpoint, onReview);
+          if (accountResult.platform_failed_count === 0) runAccounts = null;
+        }
+        if (!runAccounts && config) {
+          configResult = await config.run((receipts) => update({ config: receipts }), checkpoint, onReview);
+          if (configResult.applied) config = null;
+        }
+
+        const result: DataTransferImportResult = {
+          detected_format: format,
+          legacy_account_platform: legacyPlatform,
+          imported_account_count: accountResult?.imported_count ?? 0,
+          account_result: accountResult,
+          config_result: configResult,
+          warnings,
+          incomplete: runAccounts !== null || config !== null,
+        };
+        if (!result.incomplete) {
+          await checkpoint.finish();
+          jsonContent = '';
+        }
+        update({ result });
+        return result;
+      }).finally(() => {
+        active = null;
+        transferRunning = false;
+        update({ running: false });
+      });
+      update({ running: true });
+      return active;
+    },
   };
 }
 
 export { DATA_TRANSFER_SCHEMA, DATA_TRANSFER_VERSION, CURRENT_ACCOUNT_REFRESH_STORAGE_KEY };
+export type { DataTransferConfigStage, DataTransferSelection };

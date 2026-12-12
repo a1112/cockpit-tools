@@ -153,7 +153,11 @@ function runCommand(cmd, args, options = {}) {
     throw result.error;
   }
 
-  if (typeof result.status === 'number' && result.status !== 0 && !allowFailure) {
+  if (result.status === null) {
+    throw new Error(`Command terminated (${result.signal ?? 'no exit status'}): ${formatCommand(cmd, args)}`);
+  }
+
+  if (result.status !== 0 && !allowFailure) {
     throw new Error(`Command failed (exit=${result.status}): ${formatCommand(cmd, args)}`);
   }
 
@@ -188,7 +192,6 @@ function resolveSourceDmgPath(version, options) {
   }
 
   const defaultPath = path.resolve(
-    'src-tauri',
     'target',
     DEFAULT_TARGET,
     'release',

@@ -29,17 +29,18 @@ function runStep(step) {
     env: process.env,
   });
 
-  if (typeof result.status === 'number' && result.status !== 0) {
-    return {
-      ok: false,
-      message: `Step failed: ${step.name} (exit=${result.status})`,
-    };
-  }
-
   if (result.error) {
     return {
       ok: false,
       message: `Step failed: ${step.name} (${result.error.message})`,
+    };
+  }
+
+  if (result.status !== 0) {
+    const reason = result.signal ? `signal=${result.signal}` : `exit=${result.status}`;
+    return {
+      ok: false,
+      message: `Step failed: ${step.name} (${reason})`,
     };
   }
 

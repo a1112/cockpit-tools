@@ -501,7 +501,7 @@ fn data_dir() -> Result<PathBuf, String> {
     account::get_data_dir()
 }
 
-fn tasks_path() -> Result<PathBuf, String> {
+pub(crate) fn tasks_path() -> Result<PathBuf, String> {
     Ok(data_dir()?.join(TASKS_FILE))
 }
 
@@ -509,7 +509,7 @@ fn history_path() -> Result<PathBuf, String> {
     Ok(data_dir()?.join(HISTORY_FILE))
 }
 
-fn runtime_config_path() -> Result<PathBuf, String> {
+pub(crate) fn runtime_config_path() -> Result<PathBuf, String> {
     Ok(data_dir()?.join(RUNTIME_CONFIG_FILE))
 }
 

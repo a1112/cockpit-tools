@@ -18,6 +18,7 @@
     "enable": "Activer",
     "disable": "Désactiver",
     "none": "Aucun",
+    "noOptions": "Aucune option disponible",
     "detail": "Détails",
     "editable": "Modifiable",
     "preview": "Aperçu",

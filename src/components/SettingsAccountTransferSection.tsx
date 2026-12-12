@@ -8,6 +8,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from 'react';
 import { Archive, Download, FolderOpen, RefreshCw, Trash2, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -20,12 +21,20 @@ import {
   AccountTransferImportProgressDetail,
 } from '../services/accountTransferService';
 import {
+  DataTransferConfigStage,
   DataTransferImportResult,
+  DataTransferImportSession,
   DataTransferSelection,
+  createDataTransferImport,
   exportDataTransferJson,
   getDataTransferFileNameBase,
-  importDataTransferJson,
 } from '../services/dataTransferService';
+import {
+  clearDataTransferCheckpoint,
+  DataTransferCheckpoint,
+  getDataTransferCheckpoint,
+  TransferReviewDecision,
+} from '../services/dataTransferCheckpoint';
 import {
   AUTO_BACKUP_STATE_CHANGED_EVENT,
   AutoBackupFileEntry,
@@ -50,12 +59,40 @@ import { ALL_PLATFORM_IDS, PlatformId } from '../types/platform';
 import { getPlatformLabel } from '../utils/platformMeta';
 
 type TransferFeedbackTone = 'loading' | 'success' | 'error';
-type FeedbackSetter = Dispatch<SetStateAction<TransferFeedback | null>>;
 
 interface TransferFeedback {
   tone: TransferFeedbackTone;
   text: string;
 }
+
+interface TransferImportJob {
+  source: 'manual' | 'backup';
+  fileName?: string;
+  session: DataTransferImportSession;
+}
+
+// Keep an interrupted import available when either modal or the settings page is closed.
+let retainedImportJob: TransferImportJob | null = null;
+const subscribeWithoutImport = () => () => {};
+const noImportSnapshot = () => null;
+
+const CONFIG_STAGE_LABELS: Record<DataTransferConfigStage, [string, string]> = {
+  prepare: ['Resolve account references', '匹配账号引用'],
+  userSettings: ['General settings', '通用设置'],
+  autoLaunch: ['Launch at login', '开机启动'],
+  modelGroups: ['Model groups', '模型分组'],
+  accountGroups: ['Antigravity account groups', 'Antigravity 账号分组'],
+  codexGroups: ['Codex account groups', 'Codex 账号分组'],
+  modelProviders: ['Codex model providers', 'Codex 模型供应商配置'],
+  instances: ['Instances', '多开实例'],
+  antigravityEnabled: ['Antigravity wake-up preference', 'Antigravity 唤醒开关'],
+  antigravityTasks: ['Antigravity wake-up tasks', 'Antigravity 唤醒任务'],
+  antigravityScheduler: ['Antigravity scheduler', 'Antigravity 唤醒调度'],
+  antigravityVersion: ['Antigravity version setting', 'Antigravity 版本设置'],
+  codexRuntime: ['Codex wake-up runtime', 'Codex 唤醒运行环境'],
+  codexTasks: ['Codex wake-up tasks', 'Codex 唤醒任务'],
+  refreshInterval: ['Account refresh intervals', '账号刷新间隔'],
+};
 
 const DEFAULT_TRANSFER_SELECTION: DataTransferSelection = {
   includeAccounts: true,
@@ -73,7 +110,21 @@ function normalizeImportErrorMessage(
   rawError: string,
   fallbackMessage: string,
   t: (key: string, options?: Record<string, unknown>) => string,
+  isChinese: boolean,
 ): string {
+  if (rawError === 'transfer_source_mismatch') {
+    return t('settings.transfer.receipt.sourceMismatch', { defaultValue: isChinese
+      ? '内容摘要与待恢复的导入不一致。请重新选择原文件、粘贴原文或恢复原备份。'
+      : 'This content does not match the pending import. Choose the original file, paste the original JSON, or restore the original backup.' });
+  }
+  if (rawError === 'transfer_review_required') {
+    return t('settings.transfer.receipt.reviewRequired', { defaultValue: isChinese
+      ? '需要人工核对待确认步骤' : 'Manual verification required' });
+  }
+  if (rawError.startsWith('transfer_checkpoint_')) {
+    return t('settings.transfer.receipt.checkpointError', { defaultValue: isChinese
+      ? '无法安全更新导入进度，请重新读取回执后继续。' : 'Import progress could not be updated safely. Reload the receipt before continuing.' });
+  }
   if (rawError === 'transfer_selection_required') {
     return t('settings.transfer.errors.selectionRequired');
   }
@@ -147,25 +198,40 @@ function buildPlatformBackupFileName(fileName: string, platform: PlatformId): st
 }
 
 export function SettingsAccountTransferSection() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const isChinese = i18n.language?.toLowerCase().startsWith('zh') ?? false;
   const importFileInputRef = useRef<HTMLInputElement | null>(null);
-  const modalBodyRef = useRef<HTMLDivElement | null>(null);
   const progressListRef = useRef<HTMLDivElement | null>(null);
 
   const [showExportOptionsModal, setShowExportOptionsModal] = useState(false);
   const [showImportModal, setShowImportModal] = useState(false);
   const [showBackupManagerModal, setShowBackupManagerModal] = useState(false);
-  const [importing, setImporting] = useState(false);
+  const [importJob, setImportJob] = useState(() => retainedImportJob);
+  const [checkpoint, setCheckpoint] = useState<DataTransferCheckpoint | null>(null);
+  const [clearingCheckpoint, setClearingCheckpoint] = useState(false);
+  const checkpointRequest = useRef(0);
+  const importSnapshot = useSyncExternalStore(
+    importJob?.session.subscribe ?? subscribeWithoutImport,
+    importJob?.session.getSnapshot ?? noImportSnapshot,
+    noImportSnapshot,
+  );
+  const importing = importSnapshot?.running ?? false;
+  const importProgress = importSnapshot?.accounts ?? null;
+  const importNeedsRetry = !!importJob && !importing &&
+    (importSnapshot?.result?.incomplete ?? retainedImportJob === importJob);
   const [jsonInput, setJsonInput] = useState('');
   const [feedback, setFeedback] = useState<TransferFeedback | null>(null);
   const [backupFeedback, setBackupFeedback] = useState<TransferFeedback | null>(null);
-  const [importProgress, setImportProgress] = useState<AccountTransferImportProgress | null>(null);
   const [exportSelection, setExportSelection] = useState<DataTransferSelection>({
     ...DEFAULT_TRANSFER_SELECTION,
   });
   const [importSelection, setImportSelection] = useState<DataTransferSelection>({
     ...DEFAULT_TRANSFER_SELECTION,
   });
+  const recovery = checkpoint && !checkpoint.finished ? checkpoint : null;
+  const effectiveImportSelection = recovery ?? importSelection;
+  const canClearCheckpoint = !!checkpoint && (checkpoint.finished ||
+    (!checkpoint.pending && Object.keys(checkpoint.completed).length === 0));
   const [backupSettings, setBackupSettings] = useState<AutoBackupSettings | null>(null);
   const [backupFiles, setBackupFiles] = useState<AutoBackupFileEntry[]>([]);
   const [backupLoading, setBackupLoading] = useState(true);
@@ -237,14 +303,13 @@ export function SettingsAccountTransferSection() {
     if (importing) return;
     setShowImportModal(false);
     setJsonInput('');
-    setImportProgress(null);
     setFeedback(null);
   }, [importing]);
 
   const closeBackupManagerModal = useCallback(() => {
-    if (backupSaving || backupRunning || backupImportingFile || backupDeletingFile) return;
+    if (importing || backupSaving || backupRunning || backupImportingFile || backupDeletingFile) return;
     setShowBackupManagerModal(false);
-  }, [backupDeletingFile, backupImportingFile, backupRunning, backupSaving]);
+  }, [backupDeletingFile, backupImportingFile, backupRunning, backupSaving, importing]);
 
   const calcProgressPercent = useCallback((progress: AccountTransferImportProgress | null) => {
     if (!progress || progress.total_platforms <= 0) {
@@ -254,13 +319,12 @@ export function SettingsAccountTransferSection() {
   }, []);
 
   const getDetailStatusText = useCallback(
-    (detail: AccountTransferImportProgressDetail) => {
-      if (detail.status === 'running') return t('common.shared.import.progress.statusRunning');
-      if (detail.status === 'success') return t('common.success');
-      if (detail.status === 'failed') return t('common.failed');
-      if (detail.status === 'pending') return t('common.shared.import.progress.statusPending');
-      if (detail.status === 'skipped') return t('common.shared.import.progress.statusSkipped');
-      return '-';
+    (status: AccountTransferImportProgressDetail['status']) => {
+      if (status === 'running') return t('common.shared.import.progress.statusRunning');
+      if (status === 'success') return t('common.success');
+      if (status === 'failed') return t('common.failed');
+      if (status === 'pending') return t('common.shared.import.progress.statusPending');
+      return t('common.shared.import.progress.statusSkipped');
     },
     [t],
   );
@@ -272,7 +336,10 @@ export function SettingsAccountTransferSection() {
         return `⏳ ${platformLabel} ${t('common.shared.import.progress.statusRunning')}`;
       }
       if (detail.status === 'failed') {
-        const suffix = detail.error ? `（${detail.error}）` : '';
+        const error = detail.error === 'no_accounts_imported'
+          ? t('modals.import.noAccountsFound')
+          : detail.error && normalizeImportErrorMessage(detail.error, t('messages.jsonRequired'), t, isChinese);
+        const suffix = error ? ` (${error})` : '';
         return `❌ ${platformLabel} ${detail.imported_count}/${detail.expected_count}${suffix}`;
       }
       if (detail.status === 'success') {
@@ -283,13 +350,15 @@ export function SettingsAccountTransferSection() {
       }
       return `➖ ${platformLabel} ${t('common.shared.import.progress.statusSkipped')}`;
     },
-    [t],
+    [isChinese, t],
   );
 
   const buildImportFeedback = useCallback(
     (result: DataTransferImportResult): TransferFeedback => {
       const parts: string[] = [];
-      const accountError = firstAccountImportError(result);
+      const rawAccountError = firstAccountImportError(result);
+      const accountError = rawAccountError && normalizeImportErrorMessage(rawAccountError,
+        t('messages.jsonRequired'), t, isChinese);
 
       if (result.imported_account_count > 0) {
         parts.push(
@@ -311,18 +380,18 @@ export function SettingsAccountTransferSection() {
         parts.push(t('settings.transfer.feedback.configSectionMissing'));
       }
 
-      if ((result.config_result?.unresolved_account_ref_count ?? 0) > 0) {
+      if (result.config_result?.applied && result.config_result.unresolved_account_ref_count > 0) {
         parts.push(
           t('settings.transfer.feedback.unresolvedRefs', {
-            count: result.config_result?.unresolved_account_ref_count ?? 0,
+            count: result.config_result.unresolved_account_ref_count,
           }),
         );
       }
 
-      if ((result.config_result?.disabled_task_count ?? 0) > 0) {
+      if (result.config_result?.applied && result.config_result.disabled_task_count > 0) {
         parts.push(
           t('settings.transfer.feedback.disabledTasks', {
-            count: result.config_result?.disabled_task_count ?? 0,
+            count: result.config_result.disabled_task_count,
           }),
         );
       }
@@ -334,9 +403,13 @@ export function SettingsAccountTransferSection() {
       if (accountError) {
         parts.push(
           t('settings.transfer.feedback.partialAccountFailure', {
-            error: accountError,
+            error: accountError === 'no_accounts_imported' ? t('modals.import.noAccountsFound') : accountError,
           }),
         );
+      }
+
+      if (result.incomplete) {
+        parts.push(t('settings.transfer.receipt.paused', isChinese ? '导入已暂停' : 'Import paused'));
       }
 
       if (parts.length === 0) {
@@ -344,111 +417,129 @@ export function SettingsAccountTransferSection() {
       }
 
       return {
-        tone: accountError ? 'error' : 'success',
+        tone: result.incomplete ? 'error' : 'success',
         text: parts.join('；'),
       };
     },
-    [t],
+    [isChinese, t],
   );
 
-  const executeImportContent = useCallback(
-    async (
-      content: string,
-      selection: DataTransferSelection,
-      setTargetFeedback: FeedbackSetter,
-      options: {
-        clearJsonInput?: boolean;
-        showProgress?: boolean;
-      } = {},
-    ) => {
-      const trimmed = content.trim();
-      if (!trimmed) {
-        setTargetFeedback({
-          tone: 'error',
-          text: t('common.shared.token.empty'),
-        });
-        return false;
-      }
+  const refreshTransferCheckpoint = useCallback(async () => {
+    const request = ++checkpointRequest.current;
+    const stored = await getDataTransferCheckpoint();
+    if (checkpointRequest.current === request) setCheckpoint(stored);
+    return stored;
+  }, []);
 
-      if (!hasSelection(selection)) {
-        setTargetFeedback({
-          tone: 'error',
-          text: t('settings.transfer.errors.selectionRequired'),
-        });
-        return false;
-      }
+  useEffect(() => {
+    void refreshTransferCheckpoint().catch(() => {});
+  }, [refreshTransferCheckpoint]);
 
-      const showProgress = options.showProgress !== false;
-
-      setImporting(true);
-      setImportProgress(null);
+  const executeImportJob = useCallback(
+    async (job: TransferImportJob, decision?: TransferReviewDecision) => {
+      const setTargetFeedback = job.source === 'manual' ? setFeedback : setBackupFeedback;
       setTargetFeedback({
         tone: 'loading',
         text: t('common.shared.import.importing'),
       });
 
       try {
-        const result = await importDataTransferJson(trimmed, {
-          ...selection,
-          onAccountProgress: showProgress
-            ? (progress) => {
-                setImportProgress(progress);
-              }
-            : undefined,
-        });
-
-        const hasConfigImported = result.config_result?.applied === true;
-        const hasAccountsImported = result.imported_account_count > 0;
-
-        if (!hasAccountsImported && !hasConfigImported) {
-          if ((result.account_result?.platform_failed_count ?? 0) > 0) {
-            const firstError = firstAccountImportError(result) ?? t('common.failed');
-            setTargetFeedback({
-              tone: 'error',
-              text: t('common.shared.import.failedMsg', {
-                error: firstError,
-              }),
-            });
-            return false;
-          }
-
+        const result = await job.session.run(decision);
+        if (result.incomplete) {
+          setTargetFeedback(buildImportFeedback(result));
+          return;
+        }
+        if (retainedImportJob === job) retainedImportJob = null;
+        if (!result.config_result?.applied && result.imported_account_count === 0) {
           setTargetFeedback({
             tone: 'error',
             text: t('modals.import.noAccountsFound'),
           });
-          return false;
+          return;
         }
-
         setTargetFeedback(buildImportFeedback(result));
-        if (options.clearJsonInput) {
-          setJsonInput('');
-        }
-        return true;
+        if (job.source === 'manual') setJsonInput('');
       } catch (error) {
-        const rawError = normalizeError(error);
+        const code = normalizeError(error);
+        if (code === 'transfer_source_mismatch' || code === 'transfer_import_busy') {
+          if (retainedImportJob === job) retainedImportJob = null;
+          setImportJob((current) => current === job ? null : current);
+        }
         setTargetFeedback({
           tone: 'error',
           text: t('common.shared.import.failedMsg', {
-            error: normalizeImportErrorMessage(rawError, t('messages.jsonRequired'), t),
+            error: normalizeImportErrorMessage(code, t('messages.jsonRequired'), t, isChinese),
           }),
         });
-        return false;
       } finally {
-        setImporting(false);
-        if (!showProgress) {
-          setImportProgress(null);
-        }
+        await refreshTransferCheckpoint().catch(() => {});
       }
     },
-    [buildImportFeedback, t],
+    [buildImportFeedback, isChinese, refreshTransferCheckpoint, t],
   );
 
+  const executeImportContent = useCallback(
+    async (content: string, selection: DataTransferSelection, source: TransferImportJob['source'], fileName?: string) => {
+      if (retainedImportJob) return;
+      const setTargetFeedback = source === 'manual' ? setFeedback : setBackupFeedback;
+      setImportJob(null);
+      const trimmed = content.trim();
+      if (!trimmed) {
+        setTargetFeedback({ tone: 'error', text: t('common.shared.token.empty') });
+        return;
+      }
+      try {
+        const stored = await refreshTransferCheckpoint();
+        if (retainedImportJob) return;
+        const chosen = stored && !stored.finished ? stored : selection;
+        const session = createDataTransferImport(content, {
+          includeAccounts: chosen.includeAccounts,
+          includeConfig: chosen.includeConfig,
+        });
+        const job = { source, fileName, session };
+        retainedImportJob = job;
+        setImportJob(job);
+        await executeImportJob(job);
+      } catch (error) {
+        setTargetFeedback({
+          tone: 'error',
+          text: t('common.shared.import.failedMsg', {
+            error: normalizeImportErrorMessage(normalizeError(error), t('messages.jsonRequired'), t, isChinese),
+          }),
+        });
+      }
+    },
+    [executeImportJob, isChinese, refreshTransferCheckpoint, t],
+  );
+
+  const detachInterruptedImport = useCallback(() => {
+    if (importJob?.session.getSnapshot().running) return;
+    if (retainedImportJob && retainedImportJob === importJob) retainedImportJob = null;
+    setImportJob(null);
+    setJsonInput('');
+    setFeedback(null);
+    setBackupFeedback(null);
+  }, [importJob]);
+
+  const clearImportReceipt = useCallback(async () => {
+    if (!checkpoint || !canClearCheckpoint || importing || clearingCheckpoint) return;
+    setClearingCheckpoint(true);
+    const setTargetFeedback = showBackupManagerModal ? setBackupFeedback : setFeedback;
+    try {
+      await clearDataTransferCheckpoint(checkpoint);
+      detachInterruptedImport();
+    } catch (error) {
+      setTargetFeedback({ tone: 'error', text: normalizeImportErrorMessage(normalizeError(error), '', t, isChinese) });
+    } finally {
+      await refreshTransferCheckpoint().catch(() => {});
+      setClearingCheckpoint(false);
+    }
+  }, [canClearCheckpoint, checkpoint, clearingCheckpoint, detachInterruptedImport, importing, isChinese, refreshTransferCheckpoint,
+    showBackupManagerModal, t]);
+
   const handleImportContent = useCallback(
-    async (content: string) => {
-      await executeImportContent(content, importSelection, setFeedback, {
-        clearJsonInput: true,
-        showProgress: true,
-      });
+    async (content: string, fileName?: string) => {
+      await executeImportContent(content, importSelection, 'manual', fileName);
     },
     [executeImportContent, importSelection],
   );
@@ -462,10 +553,16 @@ export function SettingsAccountTransferSection() {
       const file = event.target.files?.[0];
       event.target.value = '';
       if (!file) return;
-      const content = await file.text();
-      await handleImportContent(content);
+      try {
+        await handleImportContent(await file.text(), file.name);
+      } catch (error) {
+        setFeedback({
+          tone: 'error',
+          text: t('common.shared.import.failedMsg', { error: normalizeError(error) }),
+        });
+      }
     },
-    [handleImportContent],
+    [handleImportContent, t],
   );
 
   const renderSelectionControls = useCallback(
@@ -674,12 +771,15 @@ export function SettingsAccountTransferSection() {
         result.deleted_files.length > 0
           ? 'settings.transfer.backup.feedback.runSuccessWithCleanup'
           : 'settings.transfer.backup.feedback.runSuccess';
+      const savedMessage = t(feedbackKey, {
+        path: result.path,
+        count: result.deleted_files.length,
+      });
       setBackupFeedback({
-        tone: 'success',
-        text: t(feedbackKey, {
-          path: result.path,
-          count: result.deleted_files.length,
-        }),
+        tone: result.cleanup_error === null ? 'success' : 'error',
+        text: result.cleanup_error === null
+          ? savedMessage
+          : `${savedMessage} ${t('settings.transfer.backup.feedback.cleanupFailed', { error: result.cleanup_error })}`,
       });
     } catch (error) {
       setBackupFeedback({
@@ -725,13 +825,11 @@ export function SettingsAccountTransferSection() {
 
   const handleImportBackup = useCallback(
     async (fileName: string) => {
+      if (retainedImportJob) return;
       setBackupImportingFile(fileName);
       try {
         const content = await readAutoBackupFile(fileName);
-        await executeImportContent(content, DEFAULT_TRANSFER_SELECTION, setBackupFeedback, {
-          clearJsonInput: false,
-          showProgress: false,
-        });
+        await executeImportContent(content, DEFAULT_TRANSFER_SELECTION, 'backup', fileName);
       } catch (error) {
         setBackupFeedback({
           tone: 'error',
@@ -855,6 +953,7 @@ export function SettingsAccountTransferSection() {
     : DEFAULT_TRANSFER_SELECTION;
   const backupMode = selectionToAutoBackupMode(backupSelection);
   const backupControlsDisabled =
+    importing ||
     backupSaving ||
     backupRunning ||
     backupImportingFile !== null ||
@@ -928,10 +1027,6 @@ export function SettingsAccountTransferSection() {
     <div className={`add-feedback ${backupFeedback.tone}`}>{backupFeedback.text}</div>
   ) : null;
   const progressPercent = calcProgressPercent(importProgress);
-  const currentPlatformDetail =
-    importProgress && importProgress.current_platform
-      ? importProgress.details.find((item) => item.platform === importProgress.current_platform) ?? null
-      : null;
   const visibleProgressDetails = importProgress
     ? importProgress.details.filter(
         (detail) =>
@@ -942,13 +1037,144 @@ export function SettingsAccountTransferSection() {
       )
     : [];
   const currentImportPlatform = importProgress?.current_platform ?? null;
-
-  useEffect(() => {
-    if (!importProgress) return;
-    const modalBody = modalBodyRef.current;
-    if (!modalBody) return;
-    modalBody.scrollTop = modalBody.scrollHeight;
-  }, [importProgress]);
+  const configReceipts = importSnapshot?.config ?? [];
+  const configStageLabel = (receipt: (typeof configReceipts)[number]) => {
+    const label = t(`settings.transfer.receipt.stages.${receipt.stage}`, CONFIG_STAGE_LABELS[receipt.stage][isChinese ? 1 : 0]);
+    return receipt.platform ? `${getPlatformLabel(receipt.platform, t)} · ${label}` : label;
+  };
+  const failedConfig = configReceipts.find((step) => step.status === 'failed');
+  const activeConfig = configReceipts.find((step) => step.status === 'running');
+  const configStatus = failedConfig ?? activeConfig;
+  const receiptTitle = t('settings.transfer.receipt.title', isChinese ? '导入回执' : 'Import receipt');
+  const review = importSnapshot?.review;
+  let reviewTarget = '';
+  if (review?.kind === 'account') {
+    reviewTarget = t('settings.transfer.receipt.reviewAccount', {
+      platform: getPlatformLabel(review.platform, t), position: review.position,
+      defaultValue: isChinese ? '{{platform}} 第 {{position}} 条导入记录' : '{{platform}} import record {{position}}',
+    });
+  } else if (review?.kind === 'zedSelection') {
+    reviewTarget = t('settings.transfer.receipt.reviewZedSelection', isChinese ? 'Zed 的本地选择记录' : 'Zed local selection');
+  } else if (review?.kind === 'config') {
+    reviewTarget = configStageLabel({ stage: review.step, platform: review.platform, status: 'failed' });
+  }
+  const clearReceiptButton = checkpoint && canClearCheckpoint && !importing && (
+    <button className="btn btn-secondary" disabled={clearingCheckpoint} onClick={() => void clearImportReceipt()}>
+      {checkpoint.finished
+        ? t('settings.transfer.receipt.clearFinished', isChinese ? '清除已完成回执' : 'Clear completed receipt')
+        : t('settings.transfer.receipt.end', isChinese ? '结束本次导入' : 'End import')}
+    </button>
+  );
+  const recoveryNotice = !importJob && recovery && (
+    <section className="settings-transfer-progress-wrap" aria-label={receiptTitle}>
+      <div className="settings-transfer-import-desc" role="status">
+        {t('settings.transfer.receipt.chooseOriginal', isChinese
+          ? '有一项导入待恢复。请重新选择原文件、粘贴原文或恢复原备份。内容摘要一致后，应用会按原勾选项恢复。'
+          : 'An import is waiting to resume. Choose the original file, paste the original JSON, or restore the original backup. The original section selection applies after the content is verified.')}
+      </div>
+      {clearReceiptButton && <div className="settings-transfer-modal-actions">{clearReceiptButton}</div>}
+    </section>
+  );
+  const importReceiptNode = importSnapshot && importJob && (
+    <section className="settings-transfer-progress-wrap" aria-label={receiptTitle}>
+      <div className="settings-transfer-progress-title">
+        {receiptTitle}{importJob.fileName && ` · ${importJob.fileName}`}
+      </div>
+      {importNeedsRetry && (
+        <>
+          <div className="settings-transfer-import-desc" role="status">
+            {t('settings.transfer.receipt.resumeHelp', isChinese
+              ? '继续时会跳过已确认写入，并读回待确认步骤。'
+              : 'Resuming skips confirmed writes and checks the pending step against storage.')}
+          </div>
+          {review && (
+            <div className="settings-transfer-import-desc" role="alert">
+              {t('settings.transfer.receipt.manualHelp', { target: reviewTarget, defaultValue: isChinese
+                ? '无法从存储确认「{{target}}」。请先在目标账号或配置页面核对是否已完整写入，再选择下方结果。若结果仍不明确，请稍后继续。'
+                : 'Storage could not confirm “{{target}}”. Check the destination account or configuration before choosing an outcome. Resume later if the outcome is still unclear.' })}
+              <div className="settings-transfer-modal-actions">
+                <button className="btn btn-secondary" onClick={() => void executeImportJob(importJob, 'applied')}>
+                  {t('settings.transfer.receipt.confirmApplied', isChinese ? '已核对，已写入' : 'Verified as applied')}
+                </button>
+                <button className="btn btn-secondary" onClick={() => void executeImportJob(importJob, 'notApplied')}>
+                  {t('settings.transfer.receipt.confirmNotApplied', isChinese ? '已核对，未写入，重试此步' : 'Verified as unwritten, retry this step')}
+                </button>
+              </div>
+            </div>
+          )}
+          <div className="settings-transfer-modal-actions">
+            <button className="btn btn-secondary" onClick={detachInterruptedImport}>
+              {t('settings.transfer.receipt.resumeLater', isChinese ? '稍后提供原件' : 'Provide the original later')}
+            </button>
+            {clearReceiptButton}
+            <button className="btn btn-primary" onClick={() => void executeImportJob(importJob)}>
+              <RefreshCw size={16} />
+              {review ? t('settings.transfer.receipt.checkAgain', isChinese ? '重新读取存储' : 'Check storage again')
+                : t('settings.transfer.receipt.retry', isChinese ? '继续未完成步骤' : 'Resume unfinished steps')}
+            </button>
+          </div>
+        </>
+      )}
+      {importSnapshot.result && !importSnapshot.result.incomplete && clearReceiptButton && (
+        <div className="settings-transfer-modal-actions">{clearReceiptButton}</div>
+      )}
+      {importProgress && (
+        <>
+          <div className="settings-transfer-progress-title">{t('common.shared.import.progress.platformDetailsTitle')}</div>
+          <div className="settings-transfer-progress-bar">
+            <div className="settings-transfer-progress-fill" style={{ width: `${progressPercent}%` }} />
+          </div>
+          <div className="settings-transfer-progress-main">
+            {t('common.shared.import.progress.overallLine', {
+              percent: progressPercent,
+              completedPlatforms: importProgress.completed_platforms,
+              totalPlatforms: importProgress.total_platforms,
+              processedAccounts: importProgress.processed_accounts,
+              totalAccounts: importProgress.total_accounts,
+            })}
+          </div>
+          <div ref={progressListRef} className="settings-transfer-progress-list">
+            {visibleProgressDetails.map((detail) => (
+              <div
+                key={detail.platform}
+                data-platform={detail.platform}
+                className={`settings-transfer-progress-item settings-transfer-progress-item--${detail.status}`}
+              >
+                <div className="settings-transfer-progress-item-line">{formatDetailLine(detail)}</div>
+              </div>
+            ))}
+          </div>
+        </>
+      )}
+      {configReceipts.length > 0 && (
+        <>
+          <div className="settings-transfer-progress-title">
+            {t('settings.transfer.receipt.config', isChinese ? '配置写入' : 'Configuration writes')}
+          </div>
+          {configStatus && (
+            <div className={`settings-transfer-progress-item settings-transfer-progress-item--${configStatus.status}`} role="status">
+              <div className="settings-transfer-progress-item-line">
+                {`${configStageLabel(configStatus)} · ${getDetailStatusText(configStatus.status)}`}
+                {configStatus.error && ` · ${normalizeImportErrorMessage(configStatus.error, t('messages.jsonRequired'), t, isChinese)}`}
+              </div>
+            </div>
+          )}
+          <div className="settings-transfer-progress-list">
+            {configReceipts.filter((step) => step !== configStatus).map((step) => (
+              <div
+                key={`${step.stage}:${step.platform ?? ''}`}
+                className={`settings-transfer-progress-item settings-transfer-progress-item--${step.status}`}
+              >
+                <div className="settings-transfer-progress-item-line">
+                  {`${configStageLabel(step)} · ${getDetailStatusText(step.status)}`}
+                </div>
+              </div>
+            ))}
+          </div>
+        </>
+      )}
+    </section>
+  );
 
   useEffect(() => {
     if (!importProgress) return;
@@ -1029,7 +1255,10 @@ export function SettingsAccountTransferSection() {
               disabled={importing}
             >
               {importing ? <RefreshCw size={16} className="loading-spinner" /> : <FolderOpen size={16} />}
-              {t('common.shared.import.label')}
+              {importNeedsRetry
+                ? t('settings.transfer.receipt.view', isChinese ? '查看导入回执' : 'View import receipt')
+                : recovery ? t('settings.transfer.receipt.resume', isChinese ? '恢复导入' : 'Resume import')
+                  : t('common.shared.import.label')}
             </button>
           </div>
         </div>
@@ -1100,123 +1329,66 @@ export function SettingsAccountTransferSection() {
                 </button>
               </div>
 
-              <div ref={modalBodyRef} className="modal-body settings-transfer-modal-body">
-                <p className="settings-transfer-modal-desc">
-                  {t('settings.transfer.importModalDesc')}
-                </p>
+              <div className="modal-body settings-transfer-modal-body">
+                {(importJob?.source === 'manual' || importNeedsRetry || importing) && importReceiptNode}
+                {recoveryNotice}
+                {importJob?.source === 'backup' && (importNeedsRetry || importing) ? backupFeedbackNode : feedbackNode}
+                {!importing && !importNeedsRetry && (
+                  <>
+                    <p className="settings-transfer-modal-desc">
+                      {t('settings.transfer.importModalDesc')}
+                    </p>
 
-                {renderSelectionControls(importSelection, setImportSelection, importing)}
+                    {renderSelectionControls(effectiveImportSelection, setImportSelection, !!recovery || clearingCheckpoint)}
 
-                <div className="settings-transfer-import-block">
-                  <div className="settings-transfer-import-title">
-                    {t('settings.transfer.fromFileTitle')}
-                  </div>
-                  <div className="settings-transfer-import-desc">
-                    {t('settings.transfer.fromFileDesc')}
-                  </div>
-                  <button
-                    className="btn btn-secondary"
-                    onClick={handlePickImportFile}
-                    disabled={importing || !hasSelection(importSelection)}
-                  >
-                    {importing ? <RefreshCw size={16} className="loading-spinner" /> : <FolderOpen size={16} />}
-                    {t('common.shared.import.pickFile')}
-                  </button>
-                  <input
-                    ref={importFileInputRef}
-                    type="file"
-                    accept="application/json,.json"
-                    style={{ display: 'none' }}
-                    onChange={(event) => {
-                      void handleImportFileChange(event);
-                    }}
-                  />
-                </div>
-
-                <div className="settings-transfer-json-title">
-                  {t('modals.import.orJson')}
-                </div>
-                <textarea
-                  className="export-json-textarea settings-transfer-json-input"
-                  spellCheck={false}
-                  value={jsonInput}
-                  onChange={(event) => setJsonInput(event.target.value)}
-                  placeholder={t('settings.transfer.jsonPlaceholder')}
-                />
-
-                <div className="settings-transfer-modal-actions">
-                  <button className="btn btn-secondary" onClick={closeImportModal} disabled={importing}>
-                    {t('common.cancel')}
-                  </button>
-                  <button
-                    className="btn btn-primary"
-                    onClick={() => {
-                      void handleImportContent(jsonInput);
-                    }}
-                    disabled={importing || !jsonInput.trim() || !hasSelection(importSelection)}
-                  >
-                    {importing ? <RefreshCw size={16} className="loading-spinner" /> : <Download size={16} />}
-                    {t('modals.import.importBtn')}
-                  </button>
-                </div>
-
-                {importProgress && (
-                  <div className="settings-transfer-progress-wrap">
-                    <div className="settings-transfer-progress-bar">
-                      <div
-                        className="settings-transfer-progress-fill"
-                        style={{ width: `${progressPercent}%` }}
+                    <div className="settings-transfer-import-block">
+                      <div className="settings-transfer-import-title">
+                        {t('settings.transfer.fromFileTitle')}
+                      </div>
+                      <div className="settings-transfer-import-desc">
+                        {t('settings.transfer.fromFileDesc')}
+                      </div>
+                      <button
+                        className="btn btn-secondary"
+                        onClick={handlePickImportFile}
+                        disabled={clearingCheckpoint || !hasSelection(effectiveImportSelection)}
+                      >
+                        <FolderOpen size={16} />
+                        {t('common.shared.import.pickFile')}
+                      </button>
+                      <input
+                        ref={importFileInputRef}
+                        type="file"
+                        accept="application/json,.json"
+                        hidden
+                        onChange={(event) => void handleImportFileChange(event)}
                       />
                     </div>
-                    <div className="settings-transfer-progress-main">
-                      {t('common.shared.import.progress.overallLine', {
-                        percent: progressPercent,
-                        completedPlatforms: importProgress.completed_platforms,
-                        totalPlatforms: importProgress.total_platforms,
-                        processedAccounts: importProgress.processed_accounts,
-                        totalAccounts: importProgress.total_accounts,
-                      })}
-                    </div>
 
-                    {importProgress.current_platform && currentPlatformDetail && (
-                      <div className="settings-transfer-current-platform">
-                        <div className="settings-transfer-current-line">
-                          {t('common.shared.import.progress.currentPlatformLine', {
-                            platform: getPlatformLabel(importProgress.current_platform, t),
-                            count: currentPlatformDetail.expected_count,
-                          })}
-                        </div>
-                        <div className="settings-transfer-current-line">
-                          {t('common.shared.import.progress.currentStatusLine', {
-                            status:
-                              currentPlatformDetail.status === 'running'
-                                ? t('common.shared.import.progress.statusProcessing')
-                                : getDetailStatusText(currentPlatformDetail),
-                          })}
-                        </div>
-                      </div>
-                    )}
+                    <div className="settings-transfer-json-title">{t('modals.import.orJson')}</div>
+                    <textarea
+                      className="export-json-textarea settings-transfer-json-input"
+                      spellCheck={false}
+                      value={jsonInput}
+                      onChange={(event) => setJsonInput(event.target.value)}
+                      placeholder={t('settings.transfer.jsonPlaceholder')}
+                    />
 
-                    <div className="settings-transfer-progress-title">
-                      {t('common.shared.import.progress.platformDetailsTitle')}
+                    <div className="settings-transfer-modal-actions">
+                      <button className="btn btn-secondary" onClick={closeImportModal}>
+                        {t('common.cancel')}
+                      </button>
+                      <button
+                        className="btn btn-primary"
+                        onClick={() => void handleImportContent(jsonInput)}
+                        disabled={clearingCheckpoint || !jsonInput.trim() || !hasSelection(effectiveImportSelection)}
+                      >
+                        <Download size={16} />
+                        {t('modals.import.importBtn')}
+                      </button>
                     </div>
-                    <div ref={progressListRef} className="settings-transfer-progress-list">
-                      {visibleProgressDetails.map((detail) => (
-                        <div
-                          key={detail.platform}
-                          data-platform={detail.platform}
-                          className={`settings-transfer-progress-item settings-transfer-progress-item--${detail.status}`}
-                        >
-                          <div className="settings-transfer-progress-item-line">
-                            {formatDetailLine(detail)}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
+                  </>
                 )}
-
-                {feedbackNode}
               </div>
             </div>
           </div>,
@@ -1240,6 +1412,9 @@ export function SettingsAccountTransferSection() {
                 <p className="settings-transfer-modal-desc">
                   {t('settings.transfer.backup.modalDesc')}
                 </p>
+                {(importJob?.source === 'backup' || importNeedsRetry || importing) && importReceiptNode}
+                {recoveryNotice}
+                {importJob?.source === 'manual' && (importNeedsRetry || importing) ? feedbackNode : backupFeedbackNode}
 
                 <div className="settings-backup-manager-card">
                   <div className="settings-backup-manager-head">
@@ -1551,7 +1726,7 @@ export function SettingsAccountTransferSection() {
                                   onClick={() => {
                                     void handleImportBackup(file.file_name);
                                   }}
-                                  disabled={backupControlsDisabled || isDeleting}
+                                  disabled={backupControlsDisabled || isDeleting || importNeedsRetry || clearingCheckpoint}
                                 >
                                   {isImportingBackup ? (
                                     <RefreshCw size={14} className="loading-spinner" />
@@ -1582,8 +1757,6 @@ export function SettingsAccountTransferSection() {
                     )}
                   </div>
                 </div>
-
-                {backupFeedbackNode}
 
                 <div className="settings-transfer-modal-actions">
                   <button

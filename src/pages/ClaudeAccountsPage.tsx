@@ -18,7 +18,6 @@ import * as claudeService from '../services/claudeService';
 import type { ClaudeAccount } from '../types/claude';
 import { getClaudeAccountDisplayEmail, getClaudePlanBadge } from '../types/claude';
 import { maskSensitiveValue, isPrivacyModeEnabledByDefault } from '../utils/privacy';
-import { PlatformOverviewTabsHeader } from '../components/platform/PlatformOverviewTabsHeader';
 import '../styles/pages/accounts.css';
 
 function formatDateTime(value: number): string {
@@ -199,7 +198,9 @@ export function ClaudeAccountsPage() {
 
   return (
     <div className="accounts-page provider-accounts-page">
-      <PlatformOverviewTabsHeader platform="claude" active="overview" tabs={['overview']} />
+      <div className="page-heading">
+        <h1>{t('claude.title', 'Claude Code')}</h1>
+      </div>
 
       <div className="accounts-toolbar">
         <div className="accounts-search">

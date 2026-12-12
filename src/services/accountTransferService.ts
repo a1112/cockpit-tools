@@ -1,4 +1,6 @@
+import { invoke } from '@tauri-apps/api/core';
 import { ALL_PLATFORM_IDS, PlatformId } from '../types/platform';
+import { matchesTransferValue, TransferCheckpointWriter, TransferReviewHandler, TransferWriteReadback } from './dataTransferCheckpoint';
 import * as accountService from './accountService';
 import * as codexService from './codexService';
 import * as githubCopilotService from './githubCopilotService';
@@ -148,10 +150,6 @@ export interface AccountTransferImportProgress {
   details: AccountTransferImportProgressDetail[];
 }
 
-export interface AccountTransferImportOptions {
-  onProgress?: (progress: AccountTransferImportProgress) => void;
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -207,19 +205,6 @@ function resolvePlatformPayload(rawSection: unknown): AccountTransferPlatformPay
     account_count: Array.isArray(rawSection) ? rawSection.length : 0,
     exported_data: rawSection,
   };
-}
-
-function estimatePayloadCount(payload: AccountTransferPlatformPayload): number {
-  if (payload.account_count > 0) {
-    return payload.account_count;
-  }
-  if (Array.isArray(payload.exported_data)) {
-    return payload.exported_data.length;
-  }
-  if (payload.exported_data == null) {
-    return 0;
-  }
-  return 1;
 }
 
 async function exportPlatformPayload(platform: PlatformId): Promise<AccountTransferPlatformPayload> {
@@ -279,8 +264,7 @@ export async function exportAllAccountsTransferJson(): Promise<string> {
   return JSON.stringify(bundle, null, 2);
 }
 
-function parseAccountTransferBundle(jsonContent: string): Record<PlatformId, AccountTransferPlatformPayload> {
-  const parsed = parseJsonOrThrow(jsonContent, 'invalid_json');
+function parseAccountTransferBundle(parsed: unknown): Record<string, unknown> {
   if (!isRecord(parsed)) {
     throw new Error('invalid_bundle_root');
   }
@@ -293,130 +277,172 @@ function parseAccountTransferBundle(jsonContent: string): Record<PlatformId, Acc
     throw new Error('invalid_bundle_version');
   }
 
-  const rawPlatforms = parsed.platforms;
-  if (!isRecord(rawPlatforms)) {
+  if (!isRecord(parsed.platforms)) {
     throw new Error('invalid_bundle_platforms');
   }
 
-  const platforms: Record<PlatformId, AccountTransferPlatformPayload> = {} as Record<
-    PlatformId,
-    AccountTransferPlatformPayload
-  >;
-
-  for (const platform of ALL_PLATFORM_IDS) {
-    const resolved = resolvePlatformPayload(rawPlatforms[platform]);
-    platforms[platform] =
-      resolved ??
-      ({
-        account_count: 0,
-        exported_data: [],
-      } as AccountTransferPlatformPayload);
-  }
-
-  return platforms;
+  return parsed.platforms;
 }
 
-export async function importAllAccountsFromTransferJson(
-  jsonContent: string,
-  options: AccountTransferImportOptions = {},
-): Promise<AccountTransferImportResult> {
-  const { onProgress } = options;
-  const platforms = parseAccountTransferBundle(jsonContent);
-  const progressDetails: AccountTransferImportProgressDetail[] = ALL_PLATFORM_IDS.map((platform) => {
-    const payload = platforms[platform];
+function isSimpleAccountCollection(payload: Record<string, unknown>): boolean {
+  return Object.keys(payload).every((key) => ['accounts', 'items', 'version', 'schema', 'exported_at'].includes(key));
+}
+
+function accountImportBatches(platform: PlatformId, payload: unknown): {
+  batches: unknown[];
+  zedSelection?: string;
+} {
+  if (payload == null) return { batches: [] };
+  if (Array.isArray(payload)) return { batches: payload.map((item) => [item]) };
+  if (!isRecord(payload)) return { batches: [payload] };
+
+  if (platform === 'zed' && typeof payload.version === 'string' && Array.isArray(payload.accounts)) {
     return {
-      platform,
-      status: 'pending',
-      expected_count: estimatePayloadCount(payload),
-      imported_count: 0,
+      batches: payload.accounts.map((item) => [item]),
+      zedSelection: payload.accounts.length > 0 && typeof payload.current_account_id === 'string'
+        ? payload.current_account_id
+        : undefined,
     };
-  });
-
-  const emitProgress = (currentPlatform: PlatformId | null) => {
-    const completed = progressDetails.filter((item) =>
-      item.status === 'success' || item.status === 'failed' || item.status === 'skipped',
-    );
-    const totalAccounts = progressDetails.reduce((sum, item) => sum + item.expected_count, 0);
-    const processedAccounts = completed.reduce((sum, item) => sum + item.expected_count, 0);
-    const importedAccounts = progressDetails.reduce((sum, item) => sum + item.imported_count, 0);
-
-    onProgress?.({
-      total_platforms: progressDetails.length,
-      completed_platforms: completed.length,
-      total_accounts: totalAccounts,
-      processed_accounts: processedAccounts,
-      imported_accounts: importedAccounts,
-      current_platform: currentPlatform,
-      details: progressDetails.map((item) => ({ ...item })),
-    });
-  };
-
-  emitProgress(null);
-
-  for (const platform of ALL_PLATFORM_IDS) {
-    const adapter = PLATFORM_ADAPTERS[platform];
-    const payload = platforms[platform];
-    const data = payload.exported_data;
-    const detailIndex = progressDetails.findIndex((item) => item.platform === platform);
-    const detail = progressDetails[detailIndex];
-
-    const isEmptyPayload =
-      data == null || (Array.isArray(data) && data.length === 0);
-
-    if (isEmptyPayload) {
-      progressDetails[detailIndex] = {
-        ...detail,
-        status: 'skipped',
-        imported_count: 0,
-      };
-      emitProgress(null);
-      continue;
-    }
-
-    progressDetails[detailIndex] = {
-      ...detail,
-      status: 'running',
-      error: undefined,
-    };
-    emitProgress(platform);
-
-    try {
-      const imported = await adapter.importFromJson(JSON.stringify(data));
-      progressDetails[detailIndex] = {
-        ...progressDetails[detailIndex],
-        status: 'success',
-        imported_count: Array.isArray(imported) ? imported.length : 0,
-        error: undefined,
-      };
-      emitProgress(null);
-    } catch (error) {
-      progressDetails[detailIndex] = {
-        ...progressDetails[detailIndex],
-        status: 'failed',
-        imported_count: 0,
-        error: String(error).replace(/^Error:\s*/, ''),
-      };
-      emitProgress(null);
-    }
   }
 
-  const details: AccountTransferPlatformImportDetail[] = progressDetails.map((item) => ({
-    platform: item.platform,
-    imported_count: item.imported_count,
-    skipped: item.status === 'skipped',
-    error: item.status === 'failed' ? item.error : undefined,
-  }));
+  // These collection wrappers can contain multiple independent account writes.
+  // Preserve objects with their own account fields as an opaque legacy payload.
+  const collection = Array.isArray(payload.accounts) ? payload.accounts : payload.items;
+  if (Array.isArray(collection) && collection.length > 0 && isSimpleAccountCollection(payload)) {
+    const listKey = Array.isArray(payload.accounts) ? 'accounts' : 'items';
+    return { batches: collection.map((item) => ({ ...payload, [listKey]: [item] })) };
+  }
 
-  const importedCount = details.reduce((sum, item) => sum + item.imported_count, 0);
-  const platformFailedCount = details.filter((item) => item.error).length;
-  const platformSkippedCount = details.filter((item) => item.skipped).length;
-  const platformSuccessCount = details.length - platformFailedCount - platformSkippedCount;
+  return { batches: [payload] };
+}
 
-  return {
-    imported_count: importedCount,
-    platform_success_count: platformSuccessCount,
-    platform_failed_count: platformFailedCount,
-    platform_skipped_count: platformSkippedCount,
-    details,
+function accountRecords(payload: unknown): Record<string, unknown>[] {
+  const records = Array.isArray(payload) ? payload : isRecord(payload)
+    ? (payload.accounts ?? payload.items ?? [payload]) : [];
+  return Array.isArray(records) ? records.filter(isRecord) : [];
+}
+
+function accountCanBeCompared(account: Record<string, unknown>): boolean {
+  return ['access_token', 'refresh_token', 'openai_api_key', 'OPENAI_API_KEY', 'copilot_token',
+    'windsurf_api_key', 'token', 'tokens', 'auth_user_info_raw'].some((key) => {
+    const value = account[key];
+    return typeof value === 'string' ? value.trim().length > 0 : isRecord(value) && Object.keys(value).length > 0;
+  });
+}
+
+async function readBackAccount(platform: PlatformId, batch: unknown): Promise<TransferWriteReadback> {
+  if (isRecord(batch) && (Array.isArray(batch.accounts) || Array.isArray(batch.items)) && !isSimpleAccountCollection(batch)) {
+    return 'review';
+  }
+  const expectedRecords = accountRecords(batch);
+  if (expectedRecords.length !== 1) return 'review';
+  const [expected] = expectedRecords;
+  if (!accountCanBeCompared(expected)) return 'review';
+  const adapter = PLATFORM_ADAPTERS[platform];
+  const accounts = await adapter.listAccounts();
+  const id = typeof expected.id === 'string' && expected.id.trim() ? expected.id : null;
+  const email = expected.email;
+  const simpleAntigravity = platform === 'antigravity' && typeof email === 'string' &&
+    typeof expected.refresh_token === 'string' && Object.keys(expected).every((key) => key === 'email' || key === 'refresh_token');
+  const candidates = accounts.filter((account) => id ? account.id === id :
+    simpleAntigravity && 'email' in account && account.email === email);
+  if (candidates.length !== 1 || !candidates[0].id?.trim()) return 'review';
+  const returned = accountRecords(JSON.parse(await adapter.exportAccounts([candidates[0].id])));
+  const comparable = Object.fromEntries(Object.entries(expected).filter(([key]) =>
+    !['created_at', 'last_used', 'updated_at'].includes(key)));
+  if (returned.length !== 1 || !matchesTransferValue(comparable, returned[0], true)) return 'review';
+  return 1;
+}
+
+export function createAccountTransferImport(input: unknown, legacyPlatform?: PlatformId) {
+  const rawPlatforms = legacyPlatform ? null : parseAccountTransferBundle(input);
+  const platforms = legacyPlatform ? [legacyPlatform] : ALL_PLATFORM_IDS;
+  const entries = platforms.map((platform) => {
+    const data = rawPlatforms ? resolvePlatformPayload(rawPlatforms[platform])?.exported_data : input;
+    const { batches, zedSelection } = accountImportBatches(platform, data);
+    const detail: AccountTransferImportProgressDetail = {
+      platform,
+      status: batches.length ? 'pending' : 'skipped',
+      expected_count: batches.length,
+      imported_count: 0,
+    };
+    return { detail, batches, zedSelection, nextBatch: 0 };
+  });
+
+  return async function runAccounts(
+    onProgress: (progress: AccountTransferImportProgress) => void,
+    checkpoint: TransferCheckpointWriter,
+    onReview: TransferReviewHandler,
+  ): Promise<AccountTransferImportResult> {
+    const emitProgress = (currentPlatform: PlatformId | null) => {
+      const details = entries.map(({ detail }) => ({ ...detail }));
+      onProgress({
+        total_platforms: details.length,
+        completed_platforms: details.filter((item) => item.status === 'success' || item.status === 'skipped').length,
+        total_accounts: details.reduce((sum, item) => sum + item.expected_count, 0),
+        processed_accounts: entries.reduce((sum, entry) => sum + entry.nextBatch, 0),
+        imported_accounts: details.reduce((sum, item) => sum + item.imported_count, 0),
+        current_platform: currentPlatform,
+        details,
+      });
+    };
+
+    emitProgress(null);
+    for (const entry of entries) {
+      const { detail, batches, zedSelection } = entry;
+      if (detail.status === 'success' || detail.status === 'skipped') continue;
+      detail.status = 'running';
+      delete detail.error;
+      emitProgress(detail.platform);
+
+      try {
+        while (entry.nextBatch < batches.length) {
+          const position = entry.nextBatch + 1;
+          const id = `account:${detail.platform}:${position}`;
+          const batch = batches[entry.nextBatch];
+          detail.imported_count += await checkpoint.write(
+            id,
+            async () => {
+              const imported = await PLATFORM_ADAPTERS[detail.platform].importFromJson(JSON.stringify(batch));
+              if (!Array.isArray(imported) || imported.length === 0) throw new Error('no_accounts_imported');
+              return imported.length;
+            },
+            () => readBackAccount(detail.platform, batch),
+            (revision) => onReview(id, { kind: 'account', platform: detail.platform, position }, 1, revision),
+          );
+          entry.nextBatch += 1;
+          emitProgress(detail.platform);
+        }
+        if (zedSelection !== undefined) {
+          const id = 'account:zed:selection';
+          await checkpoint.write(id, async () => {
+            await invoke('data_transfer_restore_zed_selection', { accountId: zedSelection });
+            return 0;
+          }, async () => (await invoke('data_transfer_get_zed_selection')) === zedSelection ? 0 : 'retry',
+          (revision) => onReview(id, { kind: 'zedSelection' }, 0, revision));
+        }
+        detail.status = 'success';
+        batches.length = 0;
+        emitProgress(null);
+      } catch (error) {
+        detail.status = 'failed';
+        detail.error = String(error).replace(/^Error:\s*/, '') || 'account_import_failed';
+        emitProgress(null);
+        break;
+      }
+    }
+
+    return {
+      imported_count: entries.reduce((sum, { detail }) => sum + detail.imported_count, 0),
+      platform_success_count: entries.filter(({ detail }) => detail.status === 'success').length,
+      platform_failed_count: entries.filter(({ detail }) => detail.status === 'failed').length,
+      platform_skipped_count: entries.filter(({ detail }) => detail.status === 'skipped').length,
+      details: entries.map(({ detail }) => ({
+        platform: detail.platform,
+        imported_count: detail.imported_count,
+        skipped: detail.status === 'skipped',
+        error: detail.error,
+      })),
+    };
   };
 }

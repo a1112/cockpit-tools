@@ -190,7 +190,12 @@
   transition: all 0.15s ease;
 }
 
-.add-to-group-item:hover {
+.add-to-group-item:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.add-to-group-item:hover:not(:disabled) {
   border-color: var(--primary);
   background: rgba(59, 130, 246, 0.06);
 }

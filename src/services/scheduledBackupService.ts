@@ -40,6 +40,7 @@ export interface ManagedBackupResult {
   path: string;
   executed_at: string;
   deleted_files: string[];
+  cleanup_error: string | null;
   selection: DataTransferSelection;
   trigger: AutoBackupTrigger;
 }
@@ -256,10 +257,17 @@ export async function createManagedBackup(params: {
     fileName,
     content,
   });
-  const deletedFiles = await cleanupAutoBackupFilesInternal(params.retentionDays);
 
   if (params.markAsLastRun !== false) {
     await updateAutoBackupLastRunInternal(executedAt.toISOString());
+  }
+
+  let deletedFiles: string[] = [];
+  let cleanupError: string | null = null;
+  try {
+    deletedFiles = await cleanupAutoBackupFilesInternal(params.retentionDays);
+  } catch (error) {
+    cleanupError = String(error);
   }
 
   dispatchAutoBackupStateChanged();
@@ -269,6 +277,7 @@ export async function createManagedBackup(params: {
     path,
     executed_at: executedAt.toISOString(),
     deleted_files: deletedFiles,
+    cleanup_error: cleanupError,
     selection: params.selection,
     trigger: params.trigger,
   };

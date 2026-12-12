@@ -1553,7 +1553,8 @@ pub fn save_user_config(config: &UserConfig) -> Result<(), String> {
     let json =
         serde_json::to_string_pretty(config).map_err(|e| format!("序列化配置失败: {}", e))?;
 
-    fs::write(&config_path, json).map_err(|e| format!("写入配置文件失败: {}", e))?;
+    crate::modules::atomic_write::write_bytes_atomic(&config_path, json.as_bytes())
+        .map_err(|e| format!("写入配置文件失败: {}", e))?;
 
     // 更新运行时状态
     if let Ok(mut state) = get_runtime_state().write() {

@@ -338,6 +338,11 @@ export async function getCodexWakeupState(): Promise<CodexWakeupState> {
   return fromRawState(await invoke<RawCodexWakeupState>('codex_wakeup_get_state'));
 }
 
+export async function readPersistedCodexWakeupState(): Promise<CodexWakeupState | null> {
+  const stored = await invoke<RawCodexWakeupState | null>('data_transfer_read_config_store', { stage: 'codexTasks' });
+  return stored === null ? null : fromRawState(stored);
+}
+
 export async function saveCodexWakeupState(
   enabled: boolean,
   tasks: CodexWakeupTask[],

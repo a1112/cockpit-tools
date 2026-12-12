@@ -1,3 +1,4 @@
+pub mod account_status;
 pub mod error;
 pub mod models;
 pub mod modules;

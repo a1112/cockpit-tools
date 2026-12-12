@@ -1414,21 +1414,8 @@ pub fn load_account_index() -> CodexAccountIndex {
 fn load_account_index_checked() -> Result<CodexAccountIndex, String> {
     let path = get_accounts_storage_path();
     if !path.exists() {
-        logger::log_warn(&format!(
-            "[Codex Account][Repair] 检测到账号索引文件不存在，准备尝试自动修复: path={}",
-            path.display()
-        ));
-        if let Some(index) = repair_account_index_from_details("索引文件不存在") {
-            logger::log_info(&format!(
-                "[Codex Account][Repair] 索引文件不存在，已自动修复完成: recovered_accounts={}",
-                index.accounts.len()
-            ));
-            return Ok(index);
-        }
-        logger::log_warn(
-            "[Codex Account][Repair] 索引文件不存在，但未找到可恢复详情文件，返回空索引",
-        );
-        return Ok(CodexAccountIndex::new());
+        return Ok(repair_account_index_from_details("索引文件不存在")
+            .unwrap_or_else(CodexAccountIndex::new));
     }
 
     let content = match fs::read_to_string(&path) {
@@ -1517,16 +1504,13 @@ pub fn save_account_index(index: &CodexAccountIndex) -> Result<(), String> {
 fn repair_account_index_from_details(reason: &str) -> Option<CodexAccountIndex> {
     let index_path = get_accounts_storage_path();
     let accounts_dir = get_accounts_dir();
-    logger::log_warn(&format!(
-        "[Codex Account][Repair] 检测到索引异常，开始按详情文件重建: reason={}, index_path={}, accounts_dir={}",
-        reason,
-        index_path.display(),
-        accounts_dir.display()
-    ));
-
+    let mut has_detail_files = false;
     let mut accounts = match crate::modules::account_index_repair::load_accounts_from_details(
         &accounts_dir,
-        |account_id| load_account(account_id),
+        |account_id| {
+            has_detail_files = true;
+            load_account(account_id)
+        },
     ) {
         Ok(accounts) => accounts,
         Err(err) => {
@@ -1541,11 +1525,13 @@ fn repair_account_index_from_details(reason: &str) -> Option<CodexAccountIndex> 
     };
 
     if accounts.is_empty() {
-        logger::log_warn(&format!(
-            "[Codex Account][Repair] 账号详情目录中未发现可恢复账号，放弃自动修复: reason={}, accounts_dir={}",
-            reason,
-            accounts_dir.display()
-        ));
+        if has_detail_files || index_path.exists() {
+            logger::log_warn(&format!(
+                "[Codex Account][Repair] 账号详情目录中未发现可恢复账号，放弃自动修复: reason={}, accounts_dir={}",
+                reason,
+                accounts_dir.display()
+            ));
+        }
         return None;
     }
 

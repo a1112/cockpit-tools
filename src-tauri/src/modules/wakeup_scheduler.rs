@@ -135,7 +135,7 @@ fn lock_or_recover<'a, T>(mutex: &'a Mutex<T>, label: &str) -> std::sync::MutexG
     }
 }
 
-fn tasks_state_path() -> Result<std::path::PathBuf, String> {
+pub(crate) fn tasks_state_path() -> Result<std::path::PathBuf, String> {
     Ok(modules::account::get_data_dir()?.join(WAKEUP_TASKS_FILE))
 }
 
@@ -256,11 +256,19 @@ fn normalize_schedule(raw: ScheduleConfig) -> ScheduleConfigNormalized {
     }
 }
 
-pub fn sync_state(enabled: bool, tasks: Vec<WakeupTaskInput>) {
+pub fn sync_state(
+    enabled: bool,
+    tasks: Vec<WakeupTaskInput>,
+    require_persistence: bool,
+) -> Result<(), String> {
     if let Err(err) = persist_state(enabled, &tasks) {
+        if require_persistence {
+            return Err(err);
+        }
         modules::logger::log_warn(&format!("[WakeupTasks] 持久化任务状态失败: {}", err));
     }
     apply_state(enabled, tasks);
+    Ok(())
 }
 
 pub fn trigger_startup_tasks_if_needed(app: AppHandle) {

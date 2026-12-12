@@ -4,7 +4,7 @@
  * - 显示分组列表及账号数量
  */
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useLayoutEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { X, FolderOpen, Plus, Pencil, Trash2, FolderPlus, AlertCircle } from 'lucide-react';
 import {
@@ -280,7 +280,7 @@ interface AddToGroupModalProps {
   onClose: () => void;
   accountIds: string[];
   sourceGroupId?: string;
-  onAdded: () => Promise<void> | void;
+  onAdded: (accountIds: string[]) => Promise<void> | void;
 }
 
 export const AddToGroupModal = ({ isOpen, onClose, accountIds, sourceGroupId, onAdded }: AddToGroupModalProps) => {
@@ -288,6 +288,13 @@ export const AddToGroupModal = ({ isOpen, onClose, accountIds, sourceGroupId, on
   const [groups, setGroups] = useState<AccountGroup[]>([]);
   const [newName, setNewName] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const latestAccountIds = useRef(accountIds);
+  const canAdd = !saving && accountIds.length > 0;
+
+  useLayoutEffect(() => {
+    latestAccountIds.current = isOpen ? accountIds : [];
+  }, [accountIds, isOpen]);
 
   useEffect(() => {
     if (isOpen) {
@@ -297,56 +304,52 @@ export const AddToGroupModal = ({ isOpen, onClose, accountIds, sourceGroupId, on
     }
   }, [isOpen]);
 
-  const handleSelect = async (groupId: string) => {
+  const handleAdd = async (target: { id: string } | { name: string }) => {
+    if (!canAdd) return;
     setError(null);
+    setSaving(true);
     try {
-      if (sourceGroupId) {
-        await moveAccountsBetweenGroups(sourceGroupId, groupId, accountIds);
-      } else {
-        await addAccountsToGroup(groupId, accountIds);
+      const groupId = 'name' in target ? (await createGroup(target.name)).id : target.id;
+      const ids = latestAccountIds.current;
+      if (ids.length > 0) {
+        if (sourceGroupId) {
+          await moveAccountsBetweenGroups(sourceGroupId, groupId, ids);
+        } else {
+          await addAccountsToGroup(groupId, ids);
+        }
       }
-      await onAdded();
+      await onAdded(ids);
       onClose();
     } catch (err) {
       console.error('Failed to add accounts to group:', err);
-      setError(t('accounts.groups.error.addFailed', {
+      setError(t('name' in target ? 'accounts.groups.error.createAndAddFailed' : 'accounts.groups.error.addFailed', {
         error: String(err),
       }));
+    } finally {
+      setSaving(false);
     }
   };
 
-  const handleCreateAndAdd = async () => {
+  const handleCreateAndAdd = () => {
     const name = newName.trim();
-    if (!name) return;
-    setError(null);
-    try {
-      const group = await createGroup(name);
-      if (sourceGroupId) {
-        await moveAccountsBetweenGroups(sourceGroupId, group.id, accountIds);
-      } else {
-        await addAccountsToGroup(group.id, accountIds);
-      }
-      await onAdded();
-      onClose();
-    } catch (err) {
-      console.error('Failed to create group and add accounts:', err);
-      setError(t('accounts.groups.error.createAndAddFailed', {
-        error: String(err),
-      }));
-    }
+    if (name) void handleAdd({ name });
   };
 
   if (!isOpen) return null;
 
+  const dismiss = () => {
+    if (!saving) onClose();
+  };
+
   return (
-    <div className="modal-overlay" onClick={onClose}>
+    <div className="modal-overlay" onClick={dismiss}>
       <div className="modal add-to-group-modal" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <h2>
             <FolderPlus size={18} />
-            {sourceGroupId ? t('accounts.groups.moveToGroup') : t('accounts.groups.addToGroup')}
+            {sourceGroupId ? t('accounts.groups.moveToGroup') : t('accounts.groups.addToGroup')} ({accountIds.length})
           </h2>
-          <button className="modal-close" onClick={onClose}>
+          <button className="modal-close" onClick={dismiss} disabled={saving}>
             <X size={18} />
           </button>
         </div>
@@ -364,7 +367,7 @@ export const AddToGroupModal = ({ isOpen, onClose, accountIds, sourceGroupId, on
             <button
               className="btn btn-primary"
               onClick={handleCreateAndAdd}
-              disabled={!newName.trim()}
+              disabled={!canAdd || !newName.trim()}
             >
               <Plus size={14} />
             </button>
@@ -373,17 +376,19 @@ export const AddToGroupModal = ({ isOpen, onClose, accountIds, sourceGroupId, on
           {groups.length > 0 && (
             <div className="add-to-group-list">
               {groups.filter((g) => g.id !== sourceGroupId).map((group) => (
-                <div
+                <button
                   key={group.id}
+                  type="button"
                   className="add-to-group-item"
-                  onClick={() => handleSelect(group.id)}
+                  onClick={() => void handleAdd({ id: group.id })}
+                  disabled={!canAdd}
                 >
                   <FolderOpen size={16} className="group-icon" />
                   <span className="group-name">{group.name}</span>
                   <span className="group-count">
                     {group.accountIds.length}
                   </span>
-                </div>
+                </button>
               ))}
             </div>
           )}

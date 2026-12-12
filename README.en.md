@@ -7,7 +7,7 @@ English · [简体中文](README.md)
 [![GitHub release](https://img.shields.io/github/v/release/jlcodes99/cockpit-tools?style=flat)](https://github.com/jlcodes99/cockpit-tools/releases)
 [![GitHub issues](https://img.shields.io/github/issues/jlcodes99/cockpit-tools)](https://github.com/jlcodes99/cockpit-tools/issues)
 
-A **universal AI IDE account management tool**, currently supporting **Antigravity**, **Codex**, **GitHub Copilot**, **Windsurf**, **Kiro**, **Cursor**, **Gemini Cli**, **CodeBuddy**, **CodeBuddy CN**, **Qoder**, **Trae**, and **Zed**, with multi-instance parallel workflows.
+A **universal AI IDE account management tool**, currently supporting **Antigravity**, **Codex**, **GitHub Copilot**, **Windsurf**, **Kiro**, **Cursor**, **Gemini Cli**, **CodeBuddy**, **CodeBuddy CN**, **WorkBuddy**, **Qoder**, **Trae**, and **Zed**, with multi-instance parallel workflows.
 
 > Designed to help users efficiently manage multiple AI IDE accounts, this tool supports one-click switching, quota monitoring, wake-up tasks, and multi-instance parallel runs, helping you fully utilize resources from different accounts.
 
@@ -27,7 +27,7 @@ A **universal AI IDE account management tool**, currently supporting **Antigravi
 
 A brand new visual dashboard providing a one-stop status overview:
 
-- **Twelve-Platform Support**: Simultaneously displays Antigravity, Codex, GitHub Copilot, Windsurf, Kiro, Cursor, Gemini Cli, CodeBuddy, CodeBuddy CN, Qoder, Trae, and Zed account status
+- **Thirteen Platforms**: Shows account status for Antigravity, Codex, GitHub Copilot, Windsurf, Kiro, Cursor, Gemini Cli, CodeBuddy, CodeBuddy CN, WorkBuddy, Qoder, Trae, and Zed
 - **Quota Monitoring**: Real-time view of remaining quotas and reset times for each model
 - **Quick Actions**: One-click refresh, one-click wake-up
 - **Visual Progress**: Intuitive progress bars showing quota consumption
@@ -138,10 +138,10 @@ Manage Cursor instances with isolated profiles and lifecycle controls.
 ### 8. Gemini Cli Account Management
 
 - **Account Import**: OAuth, Token/JSON import, and local import
-- **Quota View**: Shows Total Usage, Auto + Composer, API Usage, On-Demand, and cycle information
+- **Quota View**: Shows remaining quota and reset times for Pro and Flash models
 - **Batch Operations**: Tags and bulk actions
 - **Switch Injection**: Supports injecting Gemini Cli local credentials after account switch (`~/.gemini`)
-- **Platform Limitation**: Gemini Cli multi-instance management is not supported yet
+- **Multiple Instances**: Bind an account and a separate home directory to each instance, then launch it in a terminal
 
 ### 9. CodeBuddy Account Management
 
@@ -345,7 +345,7 @@ Due to macOS security mechanisms, apps not downloaded from the App Store may tri
 
 ### Prerequisites
 
-- Node.js v18+
+- Node.js 20.19+ (20.x) or 22.12+
 - npm v9+
 - Rust (Tauri runtime)
 

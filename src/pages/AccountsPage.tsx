@@ -415,14 +415,15 @@ export function AccountsPage({ onNavigate }: AccountsPageProps) {
   const [tokenInput, setTokenInput] = useState('')
   const [deleteConfirm, setDeleteConfirm] = useState<{
     ids: string[]
-    message: string
+    batch: boolean
   } | null>(null)
   const {
     message: deleteConfirmError,
     scrollKey: deleteConfirmErrorScrollKey,
     set: setDeleteConfirmError,
   } = useModalErrorState()
-  const [deleting, setDeleting] = useState(false)
+  const [deletingIds, setDeletingIds] = useState<string[] | null>(null)
+  const deleting = deletingIds !== null
   const [groupDeleteConfirm, setGroupDeleteConfirm] = useState<{
     id: string
     name: string
@@ -483,7 +484,10 @@ export function AccountsPage({ onNavigate }: AccountsPageProps) {
     return typeof saved === 'string' && saved.trim() ? saved : null
   })
   const [showAccountGroupModal, setShowAccountGroupModal] = useState(false)
-  const [showAddToGroupModal, setShowAddToGroupModal] = useState(false)
+  const [groupSelection, setGroupSelection] = useState<{
+    ids: string[]
+    sourceGroupId: string | null
+  } | null>(null)
   const [groupAccountPickerGroupId, setGroupAccountPickerGroupId] = useState<string | null>(null)
   const [groupQuickAddGroupId, setGroupQuickAddGroupId] = useState<string | null>(null)
 
@@ -854,8 +858,8 @@ export function AccountsPage({ onNavigate }: AccountsPageProps) {
     }
 
     // 搜索过滤
-    if (searchQuery.trim()) {
-      const query = searchQuery.toLowerCase()
+    const query = searchQuery.trim().toLowerCase()
+    if (query) {
       result = result.filter((acc) => acc.email.toLowerCase().includes(query))
     }
 
@@ -894,6 +898,32 @@ export function AccountsPage({ onNavigate }: AccountsPageProps) {
     activeGroup,
     accountGroups,
   ])
+
+  const filteredIds = useMemo(
+    () => new Set(filteredAccounts.map((account) => account.id)),
+    [filteredAccounts]
+  )
+  useEffect(() => {
+    setSelected((previous) => {
+      if (previous.size === 0) return previous
+      const next = new Set(Array.from(previous).filter((id) => filteredIds.has(id)))
+      return next.size === previous.size ? previous : next
+    })
+  }, [filteredIds])
+
+  const filteredSelectedIds = useMemo(
+    () => Array.from(selected).filter((id) => filteredIds.has(id)),
+    [filteredIds, selected]
+  )
+  const filteredSelectedIdSet = useMemo(() => new Set(filteredSelectedIds), [filteredSelectedIds])
+  const batchSelectionCount = filteredSelectedIds.length
+  // Confirmations may shrink with the current selection, but never add IDs to the original request.
+  const deleteConfirmIds = deletingIds ?? (deleteConfirm?.batch
+    ? deleteConfirm.ids.filter((id) => filteredSelectedIdSet.has(id))
+    : deleteConfirm?.ids ?? [])
+  const groupSelectionIds = groupSelection && groupSelection.sourceGroupId === activeGroupId
+    ? groupSelection.ids.filter((id) => filteredSelectedIdSet.has(id))
+    : []
 
   const groupedAccounts = useMemo(() => {
     if (!groupByTag) return [] as Array<[string, typeof filteredAccounts]>
@@ -1298,34 +1328,37 @@ export function AccountsPage({ onNavigate }: AccountsPageProps) {
   }
 
   const handleDelete = (accountId: string) => {
+    if (deleting) return
     setDeleteConfirmError(null)
     setDeleteConfirm({
       ids: [accountId],
-      message: t('messages.deleteConfirm')
+      batch: false,
     })
   }
 
   const handleBatchDelete = () => {
-    if (selected.size === 0) return
+    if (deleting || batchSelectionCount === 0) return
     setDeleteConfirmError(null)
-    setDeleteConfirm({
-      ids: Array.from(selected),
-      message: t('messages.batchDeleteConfirm', { count: selected.size })
+    setDeleteConfirm({ ids: filteredSelectedIds, batch: true })
+  }
+
+  const unselectAccounts = (ids: string[]) => {
+    if (ids.length === 0) return
+    setSelected((previous) => {
+      const next = new Set(previous)
+      ids.forEach((id) => next.delete(id))
+      return next.size === previous.size ? previous : next
     })
   }
 
   const confirmDelete = async () => {
-    if (!deleteConfirm || deleting) return
-    setDeleting(true)
+    if (!deleteConfirm || deleting || deleteConfirmIds.length === 0) return
+    const ids = deleteConfirmIds
+    setDeletingIds(ids)
     setDeleteConfirmError(null)
     try {
-      await deleteAccounts(deleteConfirm.ids)
-      setSelected((prev) => {
-        if (prev.size === 0) return prev
-        const next = new Set(prev)
-        deleteConfirm.ids.forEach((id) => next.delete(id))
-        return next
-      })
+      await deleteAccounts(ids)
+      unselectAccounts(ids)
       setDeleteConfirm(null)
       setDeleteConfirmError(null)
     } catch (error) {
@@ -1336,7 +1369,7 @@ export function AccountsPage({ onNavigate }: AccountsPageProps) {
         })
       )
     } finally {
-      setDeleting(false)
+      setDeletingIds(null)
     }
   }
 
@@ -1902,17 +1935,10 @@ export function AccountsPage({ onNavigate }: AccountsPageProps) {
   }
 
   const handleExport = async () => {
-    const visibleIdSet = new Set(filteredAccounts.map((account) => account.id))
-    const selectedVisibleIds = Array.from(selected).filter((id) => visibleIdSet.has(id))
-    const ids = selectedVisibleIds.length > 0 ? selectedVisibleIds : filteredAccounts.map((account) => account.id)
+    const ids = batchSelectionCount > 0 ? filteredSelectedIds : filteredAccounts.map((account) => account.id)
     if (ids.length === 0) return
     await exportModal.startExport(ids)
   }
-
-  const exportSelectionCount = filteredAccounts.reduce(
-    (count, account) => count + (selected.has(account.id) ? 1 : 0),
-    0,
-  )
 
   const toggleSelect = (id: string) => {
     const next = new Set(selected)
@@ -1937,10 +1963,15 @@ export function AccountsPage({ onNavigate }: AccountsPageProps) {
 
   // 从当前分组中移除选中账号
   const handleRemoveFromGroup = async () => {
-    if (!activeGroupId || selected.size === 0) return
-    await removeAccountsFromGroup(activeGroupId, Array.from(selected))
-    setSelected(new Set())
+    if (!activeGroupId || batchSelectionCount === 0) return
+    await removeAccountsFromGroup(activeGroupId, filteredSelectedIds)
+    unselectAccounts(filteredSelectedIds)
     await reloadAccountGroups()
+  }
+
+  const openBatchGroupSelection = () => {
+    if (groupSelection || batchSelectionCount === 0) return
+    setGroupSelection({ ids: filteredSelectedIds, sourceGroupId: activeGroupId })
   }
 
   const handleRemoveSingleFromGroup = useCallback(
@@ -3279,23 +3310,23 @@ export function AccountsPage({ onNavigate }: AccountsPageProps) {
               {activeGroup.name}
               <span className="breadcrumb-count">({filteredAccounts.length})</span>
             </span>
-            {selected.size > 0 && (
+            <button
+              className="btn btn-secondary breadcrumb-remove-btn"
+              onClick={() => setGroupQuickAddGroupId(activeGroup.id)}
+              title={t('accounts.groups.addAccounts')}
+            >
+              <FolderPlus size={14} />
+              {t('accounts.groups.addAccounts')}
+            </button>
+            {batchSelectionCount > 0 && (
               <>
                 <button
                   className="btn btn-secondary breadcrumb-remove-btn"
-                  onClick={() => setGroupQuickAddGroupId(activeGroup.id)}
-                  title={t('accounts.groups.addAccounts')}
-                >
-                  <FolderPlus size={14} />
-                  {t('accounts.groups.addAccounts')}
-                </button>
-                <button
-                  className="btn btn-secondary breadcrumb-remove-btn"
-                  onClick={() => setShowAddToGroupModal(true)}
+                  onClick={openBatchGroupSelection}
                   title={t('accounts.groups.moveToGroup')}
                 >
                   <FolderPlus size={14} />
-                  {t('accounts.groups.moveToGroup')} ({selected.size})
+                  {t('accounts.groups.moveToGroup')} ({batchSelectionCount})
                 </button>
                 <button
                   className="btn btn-secondary breadcrumb-remove-btn"
@@ -3303,19 +3334,9 @@ export function AccountsPage({ onNavigate }: AccountsPageProps) {
                   title={t('accounts.groups.removeFromGroup')}
                 >
                   <LogOut size={14} />
-                  {t('accounts.groups.removeFromGroup')} ({selected.size})
+                  {t('accounts.groups.removeFromGroup')} ({batchSelectionCount})
                 </button>
               </>
-            )}
-            {selected.size === 0 && (
-              <button
-                className="btn btn-secondary breadcrumb-remove-btn"
-                onClick={() => setGroupQuickAddGroupId(activeGroup.id)}
-                title={t('accounts.groups.addAccounts')}
-              >
-                <FolderPlus size={14} />
-                {t('accounts.groups.addAccounts')}
-              </button>
             )}
           </div>
         )}
@@ -3481,33 +3502,33 @@ export function AccountsPage({ onNavigate }: AccountsPageProps) {
               onClick={handleExport}
               disabled={exporting || filteredAccounts.length === 0}
               title={
-                exportSelectionCount > 0
-                  ? `${t('accounts.export')} (${exportSelectionCount})`
+                batchSelectionCount > 0
+                  ? `${t('accounts.export')} (${batchSelectionCount})`
                   : t('accounts.export')
               }
               aria-label={
-                exportSelectionCount > 0
-                  ? `${t('accounts.export')} (${exportSelectionCount})`
+                batchSelectionCount > 0
+                  ? `${t('accounts.export')} (${batchSelectionCount})`
                   : t('accounts.export')
               }
             >
               <Upload size={14} />
             </button>
-            {selected.size > 0 && (
+            {batchSelectionCount > 0 && (
               <>
                 <button
                   className="btn btn-secondary icon-only"
-                  onClick={() => setShowAddToGroupModal(true)}
-                  title={t('accounts.groups.addToGroup')}
-                  aria-label={t('accounts.groups.addToGroup')}
+                  onClick={openBatchGroupSelection}
+                  title={`${t('accounts.groups.addToGroup')} (${batchSelectionCount})`}
+                  aria-label={`${t('accounts.groups.addToGroup')} (${batchSelectionCount})`}
                 >
                   <FolderPlus size={14} />
                 </button>
                 <button
                   className="btn btn-danger icon-only"
                   onClick={handleBatchDelete}
-                  title={`${t('common.delete')} (${selected.size})`}
-                  aria-label={`${t('common.delete')} (${selected.size})`}
+                  title={`${t('common.delete')} (${batchSelectionCount})`}
+                  aria-label={`${t('common.delete')} (${batchSelectionCount})`}
                 >
                   <Trash2 size={14} />
                 </button>
@@ -4091,7 +4112,9 @@ export function AccountsPage({ onNavigate }: AccountsPageProps) {
             </div>
             <div className="modal-body">
               <ModalErrorMessage message={deleteConfirmError} scrollKey={deleteConfirmErrorScrollKey} />
-              <p>{deleteConfirm.message}</p>
+              <p>{deleteConfirm.batch
+                ? t('messages.batchDeleteConfirm', { count: deleteConfirmIds.length })
+                : t('messages.deleteConfirm')}</p>
             </div>
             <div className="modal-footer">
               <button
@@ -4107,7 +4130,7 @@ export function AccountsPage({ onNavigate }: AccountsPageProps) {
               <button
                 className="btn btn-danger"
                 onClick={confirmDelete}
-                disabled={deleting}
+                disabled={deleting || deleteConfirmIds.length === 0}
               >
                 {t('common.confirm')}
               </button>
@@ -4646,13 +4669,13 @@ export function AccountsPage({ onNavigate }: AccountsPageProps) {
 
       {/* 添加到分组弹窗 */}
       <AddToGroupModal
-        isOpen={showAddToGroupModal}
-        onClose={() => setShowAddToGroupModal(false)}
-        accountIds={Array.from(selected)}
-        sourceGroupId={activeGroupId || undefined}
-        onAdded={async () => {
+        isOpen={groupSelection !== null}
+        onClose={() => setGroupSelection(null)}
+        accountIds={groupSelectionIds}
+        sourceGroupId={groupSelection?.sourceGroupId ?? undefined}
+        onAdded={async (ids) => {
           await reloadAccountGroups()
-          setSelected(new Set())
+          unselectAccounts(ids)
         }}
       />
 

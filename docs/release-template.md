@@ -16,7 +16,7 @@
 
 - Windows:
 - macOS:
-- Linux/Ubuntu: 不再提供官方安装包
+- Linux（x86_64 / ARM64）：AppImage、DEB、RPM
 
 ### 文件校验（SHA256）
 
@@ -50,7 +50,7 @@
 
 - Windows:
 - macOS:
-- Linux/Ubuntu: no official installer is provided
+- Linux (x86_64 / ARM64): AppImage, DEB, RPM
 
 ### File Integrity (SHA256)
 

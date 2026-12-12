@@ -233,7 +233,7 @@ fn remove_deprecated_groups(settings: &mut GroupSettings) {
 }
 
 /// 获取分组配置文件路径
-fn get_group_settings_path() -> PathBuf {
+pub(crate) fn get_group_settings_path() -> PathBuf {
     get_shared_dir().join(GROUP_SETTINGS_FILE)
 }
 

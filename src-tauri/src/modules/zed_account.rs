@@ -366,6 +366,16 @@ pub fn resolve_current_account_id() -> Option<String> {
         .then_some(current_id)
 }
 
+pub(crate) fn read_persisted_selection() -> Result<Option<String>, String> {
+    let content = match fs::read(get_accounts_index_path()?) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.to_string()),
+    };
+    let index: ZedAccountIndex = serde_json::from_slice(&content).map_err(|err| err.to_string())?;
+    Ok(index.current_account_id)
+}
+
 pub fn set_current_account_id(account_id: Option<&str>) -> Result<(), String> {
     let _lock = ZED_ACCOUNT_INDEX_LOCK
         .lock()

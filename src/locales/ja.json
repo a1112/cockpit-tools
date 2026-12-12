@@ -18,6 +18,7 @@
     "enable": "有効化",
     "disable": "無効化",
     "none": "なし",
+    "noOptions": "利用できる選択肢がありません",
     "detail": "詳細",
     "editable": "編集可",
     "preview": "プレビュー",

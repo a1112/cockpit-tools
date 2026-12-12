@@ -325,10 +325,7 @@ jobs:
 
   update-homebrew-cask:
     name: Update Homebrew Cask
-    needs:
-      - release
-      - rebuild-latest-json
-      - upload-checksums
+    needs: publish-release
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
@@ -419,8 +416,7 @@ jobs:
   publish-release:
     name: Publish release as latest
     needs:
-      - release
-      - rebuild-latest-json
+      - upload-checksums
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:

@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-const ACCOUNTS_INDEX_FILE: &str = "gemini_accounts.json";
+pub(crate) const ACCOUNTS_INDEX_FILE: &str = "gemini_accounts.json";
 const ACCOUNTS_DIR: &str = "gemini_accounts";
 const GEMINI_QUOTA_ALERT_COOLDOWN_SECONDS: i64 = 10 * 60;
 

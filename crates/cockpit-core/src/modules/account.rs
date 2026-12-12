@@ -193,14 +193,18 @@ fn clear_deleted_account_fingerprint(email: &str) -> Result<(), String> {
 
 /// 获取数据目录路径
 pub fn get_data_dir() -> Result<PathBuf, String> {
-    let home = dirs::home_dir().ok_or("无法获取用户主目录")?;
-    let data_dir = home.join(DATA_DIR);
+    let data_dir = data_dir_path()?;
 
     if !data_dir.exists() {
         fs::create_dir_all(&data_dir).map_err(|e| format!("创建数据目录失败: {}", e))?;
     }
 
     Ok(data_dir)
+}
+
+pub(crate) fn data_dir_path() -> Result<PathBuf, String> {
+    let home = dirs::home_dir().ok_or("无法获取用户主目录")?;
+    Ok(home.join(DATA_DIR))
 }
 
 /// 获取账号目录路径

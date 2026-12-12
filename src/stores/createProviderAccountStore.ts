@@ -45,7 +45,7 @@ type ProviderMapper<TAccount> = {
 };
 
 type ProviderStoreOptions = {
-  platformId: PlatformId;
+  platformId: PlatformId | null;
   currentAccountIdKey?: string;
   resolveCurrentAccountId?: () => Promise<string | null>;
   persistCurrentAccountId?: boolean;
@@ -75,6 +75,7 @@ export function createProviderAccountStore<TAccount extends ProviderAccountAugme
   mapper: ProviderMapper<TAccount>,
   options: ProviderStoreOptions,
 ) {
+  const { platformId } = options;
   const currentAccountIdKey = options?.currentAccountIdKey ?? null;
   const hasCurrentAccountResolver = typeof options?.resolveCurrentAccountId === 'function';
   const shouldPersistCurrentAccountId =
@@ -278,17 +279,19 @@ export function createProviderAccountStore<TAccount extends ProviderAccountAugme
           await service.deleteAccounts(accountIds);
         }
         await get().fetchAccounts();
-        await emitAccountsChanged({
-          platformId: options.platformId,
-          reason: 'delete',
-        });
-        const nextCurrentAccountId = get().currentAccountId;
-        if (previousCurrentAccountId !== nextCurrentAccountId) {
-          await emitCurrentAccountChanged({
-            platformId: options.platformId,
-            accountId: nextCurrentAccountId,
+        if (platformId) {
+          await emitAccountsChanged({
+            platformId,
             reason: 'delete',
           });
+          const nextCurrentAccountId = get().currentAccountId;
+          if (previousCurrentAccountId !== nextCurrentAccountId) {
+            await emitCurrentAccountChanged({
+              platformId,
+              accountId: nextCurrentAccountId,
+              reason: 'delete',
+            });
+          }
         }
       } finally {
         allowNextEmptyAccountList = false;
@@ -300,11 +303,13 @@ export function createProviderAccountStore<TAccount extends ProviderAccountAugme
       await service.injectAccount(accountId);
       get().setCurrentAccountId(accountId);
       await get().fetchAccounts();
-      await emitCurrentAccountChanged({
-        platformId: options.platformId,
-        accountId: get().currentAccountId ?? accountId,
-        reason: 'switch',
-      });
+      if (platformId) {
+        await emitCurrentAccountChanged({
+          platformId,
+          accountId: get().currentAccountId ?? accountId,
+          reason: 'switch',
+        });
+      }
     },
 
     refreshToken: async (accountId: string) => {
@@ -336,10 +341,12 @@ export function createProviderAccountStore<TAccount extends ProviderAccountAugme
     importFromJson: async (jsonContent: string) => {
       const accounts = await service.importFromJson(jsonContent);
       await get().fetchAccounts();
-      await emitAccountsChanged({
-        platformId: options.platformId,
-        reason: 'import',
-      });
+      if (platformId) {
+        await emitAccountsChanged({
+          platformId,
+          reason: 'import',
+        });
+      }
       return accounts;
     },
 

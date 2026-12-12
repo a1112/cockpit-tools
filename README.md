@@ -7,7 +7,7 @@
 [![GitHub release](https://img.shields.io/github/v/release/jlcodes99/cockpit-tools?style=flat)](https://github.com/jlcodes99/cockpit-tools/releases)
 [![GitHub issues](https://img.shields.io/github/issues/jlcodes99/cockpit-tools)](https://github.com/jlcodes99/cockpit-tools/issues)
 
-一款**通用的 AI IDE 账号管理工具**，目前支持 **Antigravity**、**Codex**、**GitHub Copilot**、**Windsurf**、**Kiro**、**Cursor**、**Gemini Cli**、**CodeBuddy**、**CodeBuddy CN**、**Qoder**、**Trae** 和 **Zed**，并支持多账号多实例并行运行。
+一款**通用的 AI IDE 账号管理工具**，目前支持 **Antigravity**、**Codex**、**GitHub Copilot**、**Windsurf**、**Kiro**、**Cursor**、**Gemini Cli**、**CodeBuddy**、**CodeBuddy CN**、**WorkBuddy**、**Qoder**、**Trae** 和 **Zed**，并支持多账号多实例并行运行。
 
 
 > 本工具旨在帮助用户高效管理多个 AI IDE 账号，支持一键切换、配额监控、自动唤醒与多开实例并行运行，助您充分利用不同账号的资源。
@@ -28,7 +28,7 @@
 
 全新的可视化仪表盘，为您提供一站式的状态概览：
 
-- **十二平台支持**：同时展示 Antigravity、Codex、GitHub Copilot、Windsurf、Kiro、Cursor、Gemini Cli、CodeBuddy、CodeBuddy CN、Qoder、Trae 与 Zed 的账号状态
+- **十三平台支持**：同时展示 Antigravity、Codex、GitHub Copilot、Windsurf、Kiro、Cursor、Gemini Cli、CodeBuddy、CodeBuddy CN、WorkBuddy、Qoder、Trae 与 Zed 的账号状态
 - **配额监控**：实时查看各模型剩余配额、重置时间
 - **快捷操作**：一键刷新、一键唤醒
 - **可视化进度**：直观的进度条展示配额消耗情况
@@ -139,10 +139,10 @@ Codex 同样支持多账号多实例并行运行。比如同时打开两个 Code
 ### 8. Gemini Cli 账号管理
 
 - **账号导入**：支持 OAuth 授权、Token/JSON 导入与本地导入
-- **配额视图**：展示 Total Usage、Auto + Composer、API Usage、On-Demand 与周期信息
+- **配额视图**：展示 Pro 和 Flash 模型的剩余配额及重置时间
 - **批量管理**：支持标签与批量操作
 - **切号注入**：支持切号后注入 Gemini Cli 本地凭证（`~/.gemini`）
-- **平台限制**：Gemini Cli 暂不支持多开实例管理
+- **多开实例**：可为实例绑定账号和独立目录，并在终端中启动
 
 ### 9. CodeBuddy 账号管理
 
@@ -342,7 +342,7 @@ brew install --cask --force cockpit-tools
 
 ### 前置要求
 
-- Node.js v18+
+- Node.js 20.19+（20.x）或 22.12+
 - npm v9+
 - Rust（Tauri 运行时）
 

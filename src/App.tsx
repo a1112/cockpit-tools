@@ -61,6 +61,7 @@ import {
   type ExternalProviderImportPayload,
 } from './utils/externalProviderImport';
 import { runAutoBackupCycle } from './services/scheduledBackupService';
+import { shouldDeferWakeupStartupSync } from './services/dataTransferCheckpoint';
 import { prepareCodexLocalAccessForRestart } from './services/codexLocalAccessService';
 
 const DashboardPage = lazy(() =>
@@ -1561,8 +1562,13 @@ function MainApp() {
 
   useEffect(() => {
     const syncWakeupStateOnStartup = async () => {
-      let officialLsVersionMode = loadWakeupOfficialLsVersionMode();
       try {
+        const officialLsVersionMode = loadWakeupOfficialLsVersionMode();
+        if (await shouldDeferWakeupStartupSync()) {
+          // The native scheduler already restored its file. Browser preferences may be only partially imported.
+          await invoke('wakeup_set_official_ls_version_mode', { mode: officialLsVersionMode });
+          return;
+        }
         // 一次性迁移：升级到该版本后先将唤醒总开关置为关闭，用户仍可手动再开启
         if (localStorage.getItem(WAKEUP_FORCE_DISABLE_MIGRATION_KEY) !== '1') {
           localStorage.setItem(WAKEUP_ENABLED_KEY, 'false');
@@ -1571,7 +1577,6 @@ function MainApp() {
         const enabled = localStorage.getItem(WAKEUP_ENABLED_KEY) === 'true';
         const tasksRaw = localStorage.getItem(TASKS_STORAGE_KEY);
         const tasks = tasksRaw ? JSON.parse(tasksRaw) : [];
-        officialLsVersionMode = loadWakeupOfficialLsVersionMode();
         await invoke('wakeup_sync_state', {
           enabled,
           tasks,
@@ -1598,7 +1603,10 @@ function MainApp() {
       }
       inFlight = true;
       try {
-        await runAutoBackupCycle();
+        const result = await runAutoBackupCycle();
+        if (result && result.cleanup_error !== null) {
+          console.warn('[AutoBackup] 清理过期备份失败:', result.cleanup_error);
+        }
       } catch (error) {
         console.warn('[AutoBackup] 定期备份执行失败:', error);
       } finally {

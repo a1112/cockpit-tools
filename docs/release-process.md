@@ -22,30 +22,33 @@ npm run release:preflight
 2. `npm run typecheck`
 3. `npm run build`
 4. `cargo check`（在 `src-tauri` 下）
+5. `cargo test --lib`（在 `src-tauri` 下）
 
 可选跳过参数（排障用，不建议正式发布时使用）：
 
 ```bash
-node scripts/release/preflight.cjs --skip-locales --skip-typecheck --skip-build --skip-cargo
+node scripts/release/preflight.cjs --skip-locales --skip-typecheck --skip-build --skip-cargo --skip-cargo-test
 ```
 
-## 3. 打包产物（macOS / Windows；Homebrew 推荐）
+## 3. 打包产物与 Homebrew
 
-官方发布目标仅包含 macOS 与 Windows，不再构建或上传 Linux/Ubuntu 安装包。macOS 当前推荐使用 `universal` 安装包（同时兼容 Apple Silicon / Intel），并在上传 GitHub Release 后同步更新 Homebrew cask。
+发布工作流构建 macOS、Windows 和 Linux（x86_64 / ARM64）产物。Linux 提供 `.AppImage`、`.deb` 和 `.rpm`。macOS 推荐使用 `universal` 安装包，同时兼容 Apple Silicon 和 Intel。Homebrew cask 在上传 GitHub Release 后更新。
 
 推荐一键脚本（会执行 `universal.dmg` 构建、上传 GitHub Release 资产、更新 `Casks/cockpit-tools.rb`）：
 
 ```bash
-npm run release:github-and-cask
+node scripts/release/publish_github_release_and_cask.cjs
 ```
 
 若你已提前手动构建过 `universal.dmg`，可跳过构建步骤：
 
 ```bash
-npm run release:github-and-cask -- --skip-build
+node scripts/release/publish_github_release_and_cask.cjs --skip-build
 ```
 
-脚本前置条件：
+发布脚本与仓内 cask 默认使用 `jlcodes99/cockpit-tools`。只核对已有本地制品时可使用 `--skip-build --skip-gh --skip-cask --dry-run`。
+
+正式发布所需条件
 
 1. 已安装并登录 GitHub CLI（`gh auth status` 通过）
 2. 本机可执行 macOS Tauri 构建
@@ -57,17 +60,17 @@ rustup target add x86_64-apple-darwin
 
 ## 4. 生成 SHA256 校验文件
 
-默认扫描 `src-tauri/target/release/bundle` 和 `dist`，输出到 `release-artifacts/SHA256SUMS.txt`：
+默认扫描工作区根目录下的 `target/release/bundle` 和 `dist`，输出到 `release-artifacts/SHA256SUMS.txt`。
 
 ```bash
-npm run release:checksums
+node scripts/release/gen_checksums.cjs
 ```
 
 如果本次发布使用 `universal` 产物（Homebrew 场景，默认如此），建议显式指定 `universal` bundle 目录，确保 `*_universal.dmg` 被写入校验文件：
 
 ```bash
 node scripts/release/gen_checksums.cjs \
-  --input src-tauri/target/universal-apple-darwin/release/bundle \
+  --input target/universal-apple-darwin/release/bundle \
   --input dist \
   --output release-artifacts/SHA256SUMS.txt
 ```
@@ -76,7 +79,7 @@ node scripts/release/gen_checksums.cjs \
 
 ```bash
 node scripts/release/gen_checksums.cjs \
-  --input src-tauri/target/release/bundle \
+  --input target/release/bundle \
   --output release-artifacts/SHA256SUMS.txt
 ```
 
@@ -84,7 +87,7 @@ node scripts/release/gen_checksums.cjs \
 
 每次发布建议至少包含：
 
-1. 下载文件列表（macOS / Windows；macOS/Homebrew 场景建议包含 `*_universal.dmg`）
+1. 下载文件列表（macOS、Windows、Linux，Homebrew 使用 `*_universal.dmg`）
 2. `SHA256SUMS.txt`
 3. 更新日志（中英文）
 4. VirusTotal 链接（可选但推荐）

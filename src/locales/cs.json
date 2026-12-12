@@ -18,6 +18,7 @@
     "enable": "Povolit",
     "disable": "Zakázat",
     "none": "Žádné",
+    "noOptions": "Nejsou k dispozici žádné možnosti",
     "detail": "Detaily",
     "editable": "Upravitelné",
     "preview": "Náhled",

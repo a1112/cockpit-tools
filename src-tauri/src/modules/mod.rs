@@ -24,6 +24,7 @@ pub mod config;
 pub mod cursor_account;
 pub mod cursor_instance;
 pub mod cursor_oauth;
+pub mod data_transfer_checkpoint;
 pub mod db;
 pub mod device;
 pub mod external_import;
